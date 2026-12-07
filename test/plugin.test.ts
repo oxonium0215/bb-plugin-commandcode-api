@@ -17,16 +17,18 @@ import { clientSchema, dropNullArguments, parseRetryAfterMs } from "../src/gatew
 import { parseModelsMarkdown, pickBestVisionModel } from "../src/models.js";
 import {
   buildProviderUsageWindows,
+  buildUsageV1Windows,
   canPlanAccessModel,
   detectAccountPlan,
   formatPlanLabel,
   formatUsageResult,
+  formatUsageV1Resource,
   getPlanMonthlyCapUsd,
   getPlanRank,
 } from "../src/plan.js";
 import { ThreadSessionStore } from "../src/session-store.js";
 import { executeToolCall } from "../src/tools.js";
-import type { AccountsStatePayload } from "../src/shared-contract.js";
+import { providerUsageV1RpcContract, type AccountsStatePayload } from "../src/shared-contract.js";
 
 const tempDirs: string[] = [];
 
@@ -635,8 +637,78 @@ describe("bb-plugin-commandcode-api", () => {
       });
       expect(providerUsageResultSchema.safeParse(errResult).success).toBe(true);
       expect(errResult).toMatchObject({ supported: true, usage: { status: "error" } });
+
+      const v1Windows = buildUsageV1Windows(detected.plan!);
+      expect(v1Windows).toEqual([
+        {
+          kind: "five-hour",
+          id: "five-hour",
+          label: "5h",
+          usedPercent: 5.8,
+          resetsAt: "2026-12-08T06:00:00.000Z",
+          model: null,
+          cost: { usedUsdCents: 81, limitUsdCents: 1400 },
+        },
+        {
+          kind: "weekly",
+          id: "weekly",
+          label: "Weekly",
+          usedPercent: 6.1,
+          resetsAt: "2026-12-14T00:00:00.000Z",
+          model: null,
+          cost: { usedUsdCents: 212, limitUsdCents: 3500 },
+        },
+        {
+          kind: "custom",
+          id: "monthly",
+          label: "Monthly",
+          usedPercent: 48,
+          resetsAt: "2026-12-31T23:59:59.000Z",
+          model: null,
+          cost: { usedUsdCents: 3358, limitUsdCents: 7000 },
+        },
+      ]);
+
+      const v1Ok = formatUsageV1Resource({
+        status: "ok",
+        accountLabel: "Main",
+        plan: detected.plan!,
+      });
+      expect(
+        providerUsageV1RpcContract["provider-usage.v1.getResource"].output.safeParse(v1Ok).success,
+      ).toBe(true);
     } finally {
       server.close();
     }
+  });
+
+  it("exposes discoverable provider-usage.v1.listResources and getResource RPC endpoints", async () => {
+    const host = createFakePluginHost({ pluginId: "commandcode-api" });
+    await plugin(host.bb);
+
+    await host.harness.callRpc("accounts_add", {
+      label: "Primary",
+      apiKey: "user_usage_v1_secret_9999",
+    });
+
+    const listRes = (await host.harness.callRpc("provider-usage.v1.listResources", {})) as {
+      label?: string;
+      resources: Array<{ id: string; providerId: string; label: string; scope: { kind: string } }>;
+    };
+    expect(listRes.label).toBe("Command Code API");
+    expect(listRes.resources.length).toBe(1);
+    expect(listRes.resources[0]).toMatchObject({
+      providerId: "commandcode-api",
+      label: "Primary",
+      scope: { kind: "shared" },
+    });
+
+    const missingRes = (await host.harness.callRpc("provider-usage.v1.getResource", {
+      resourceId: "acct:does_not_exist",
+      refresh: false,
+    })) as { usage: { status: string } };
+    expect(missingRes.usage.status).toBe("unauthenticated");
+
+    await host.harness.lifecycle.dispose();
   });
 });

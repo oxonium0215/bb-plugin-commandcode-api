@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-commandcode-api",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "In-process Command Code API provider for BB with HTTP/1.1 keep-alive and multi-account failover.",
   "license": "MIT",
   "type": "module",

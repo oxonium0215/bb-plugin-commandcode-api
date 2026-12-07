@@ -21,10 +21,13 @@ export const detectedAccountPlanSchema = z.object({
   hasExtraCredits: z.boolean(),
   fiveHourUsedUsd: z.number().nullable(),
   fiveHourCapUsd: z.number().nullable(),
+  fiveHourResetsAt: z.string().nullable().optional(),
   weeklyUsedUsd: z.number().nullable(),
   weeklyCapUsd: z.number().nullable(),
+  weeklyResetsAt: z.string().nullable().optional(),
   monthlyUsedUsd: z.number().nullable().default(null),
   monthlyCapUsd: z.number().nullable().default(null),
+  monthlyResetsAt: z.string().nullable().optional(),
   checkedAt: z.number(),
 });
 
@@ -100,6 +103,7 @@ export const hostRpcContract = defineRpcContract({
       includeLocalAuth: z.boolean().optional(),
       baseURL: z.string().optional(),
       refreshPlans: z.boolean().optional(),
+      skipNetwork: z.boolean().optional(),
     }),
     output: z.object({
       localAuth: z.object({
@@ -213,5 +217,118 @@ export const serverRpcContract = defineRpcContract({
       message: z.string(),
       state: accountsStatePayloadSchema,
     }),
+  },
+});
+
+const usageV1PlanSchema = z
+  .object({
+    id: z.string().min(1),
+    multiplier: z.number().int().positive().nullable(),
+  })
+  .strict()
+  .nullable();
+
+const usageV1WindowSchema = z
+  .object({
+    kind: z.enum(["five-hour", "daily", "weekly", "custom"]).default("custom"),
+    id: z.string().min(1),
+    label: z.string().min(1),
+    usedPercent: z.number().min(0),
+    resetsAt: z.string().nullable(),
+    model: z.string().nullable(),
+    cost: z
+      .object({
+        usedUsdCents: z.number().min(0),
+        limitUsdCents: z.number().positive(),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
+export const providerUsageV1RpcContract = defineRpcContract({
+  "provider-usage.v1.listResources": {
+    input: z.object({}),
+    output: z
+      .object({
+        label: z.string().min(1).optional(),
+        resources: z.array(
+          z
+            .object({
+              accountKey: z.string().min(1).nullable(),
+              id: z.string().min(1),
+              providerId: z.string().min(1),
+              label: z.string().min(1),
+              scope: z.discriminatedUnion("kind", [
+                z.object({ kind: z.literal("shared") }).strict(),
+                z
+                  .object({
+                    kind: z.literal("host"),
+                    hostId: z.string().min(1),
+                    hostName: z.string().min(1),
+                  })
+                  .strict(),
+              ]),
+            })
+            .strict(),
+        ),
+      })
+      .strict(),
+  },
+  "provider-usage.v1.getResource": {
+    input: z.object({
+      resourceId: z.string().min(1),
+      refresh: z.boolean(),
+    }),
+    output: z
+      .object({
+        accountKey: z.string().min(1).nullable(),
+        observedAt: z.number().int().min(0).nullable(),
+        usage: z.discriminatedUnion("status", [
+          z
+            .object({
+              status: z.literal("ok"),
+              plan: usageV1PlanSchema,
+              accountEmail: z.string().nullable(),
+              planLabel: z.string().nullable(),
+              windows: z.array(usageV1WindowSchema),
+            })
+            .strict(),
+          z
+            .object({
+              status: z.literal("not_installed"),
+              plan: usageV1PlanSchema,
+              accountEmail: z.string().nullable(),
+              planLabel: z.string().nullable(),
+            })
+            .strict(),
+          z
+            .object({
+              status: z.literal("unauthenticated"),
+              plan: usageV1PlanSchema,
+              accountEmail: z.string().nullable(),
+              planLabel: z.string().nullable(),
+            })
+            .strict(),
+          z
+            .object({
+              status: z.literal("expired"),
+              plan: usageV1PlanSchema,
+              accountEmail: z.string().nullable(),
+              planLabel: z.string().nullable(),
+            })
+            .strict(),
+          z
+            .object({
+              status: z.literal("error"),
+              plan: usageV1PlanSchema,
+              accountEmail: z.string().nullable(),
+              planLabel: z.string().nullable(),
+              message: z.string(),
+            })
+            .strict(),
+        ]),
+      })
+      .strict(),
   },
 });

@@ -326,12 +326,55 @@ export function isPlanCacheFresh(
   return true;
 }
 
-function makeCostWindow(args: {
+export type UsageV1WindowKind = "five-hour" | "daily" | "weekly" | "custom";
+
+export interface UsageV1Window {
+  kind: UsageV1WindowKind;
+  id: string;
   label: string;
+  usedPercent: number;
+  resetsAt: string | null;
+  model: string | null;
+  cost: {
+    usedUsdCents: number;
+    limitUsdCents: number;
+  } | null;
+}
+
+export type UsageV1ResourceResponse = {
+  accountKey: string | null;
+  observedAt: number | null;
+  usage:
+    | {
+        status: "ok";
+        plan: { id: string; multiplier: number | null } | null;
+        accountEmail: string | null;
+        planLabel: string | null;
+        windows: UsageV1Window[];
+      }
+    | {
+        status: "not_installed" | "unauthenticated" | "expired";
+        plan: { id: string; multiplier: number | null } | null;
+        accountEmail: string | null;
+        planLabel: string | null;
+      }
+    | {
+        status: "error";
+        plan: { id: string; multiplier: number | null } | null;
+        accountEmail: string | null;
+        planLabel: string | null;
+        message: string;
+      };
+};
+
+function computeWindowMetrics(args: {
   usedUsd: number | null;
   capUsd: number | null;
-  resetsAt?: string | null;
-}): ProviderUsageWindow | null {
+}): {
+  usedPercent: number;
+  usedUsdCents: number;
+  limitUsdCents: number;
+} | null {
   if (args.usedUsd === null || args.capUsd === null) return null;
   const used = Math.max(0, args.usedUsd);
   const cap = Math.max(0, args.capUsd);
@@ -342,41 +385,135 @@ function makeCostWindow(args: {
         ? 100
         : 0;
   return {
-    label: args.label,
     usedPercent,
-    resetsAt: args.resetsAt ?? null,
-    cost: {
-      usedUsdCents: Math.round(used * 100),
-      limitUsdCents: Math.round(cap * 100),
-    },
+    usedUsdCents: Math.round(used * 100),
+    limitUsdCents: Math.round(cap * 100),
   };
+}
+
+function collectPlanWindowSpecs(plan: DetectedAccountPlan): Array<{
+  kind: UsageV1WindowKind;
+  id: string;
+  label: string;
+  usedUsd: number | null;
+  capUsd: number | null;
+  resetsAt?: string | null;
+}> {
+  return [
+    {
+      kind: "five-hour",
+      id: "five-hour",
+      label: "5h",
+      usedUsd: plan.fiveHourUsedUsd,
+      capUsd: plan.fiveHourCapUsd,
+      resetsAt: plan.fiveHourResetsAt,
+    },
+    {
+      kind: "weekly",
+      id: "weekly",
+      label: "Weekly",
+      usedUsd: plan.weeklyUsedUsd,
+      capUsd: plan.weeklyCapUsd,
+      resetsAt: plan.weeklyResetsAt,
+    },
+    {
+      kind: "custom",
+      id: "monthly",
+      label: "Monthly",
+      usedUsd: plan.monthlyUsedUsd,
+      capUsd: plan.monthlyCapUsd,
+      resetsAt: plan.monthlyResetsAt,
+    },
+  ];
 }
 
 /**
  * Convert a detected Command Code plan snapshot into BB `provider/usage` windows.
  */
 export function buildProviderUsageWindows(plan: DetectedAccountPlan): ProviderUsageWindow[] {
-  const candidates = [
-    makeCostWindow({
-      label: "5h",
-      usedUsd: plan.fiveHourUsedUsd,
-      capUsd: plan.fiveHourCapUsd,
-      resetsAt: plan.fiveHourResetsAt,
-    }),
-    makeCostWindow({
-      label: "Weekly",
-      usedUsd: plan.weeklyUsedUsd,
-      capUsd: plan.weeklyCapUsd,
-      resetsAt: plan.weeklyResetsAt,
-    }),
-    makeCostWindow({
-      label: "Monthly",
-      usedUsd: plan.monthlyUsedUsd,
-      capUsd: plan.monthlyCapUsd,
-      resetsAt: plan.monthlyResetsAt,
-    }),
-  ];
-  return candidates.filter((w): w is ProviderUsageWindow => w !== null);
+  const out: ProviderUsageWindow[] = [];
+  for (const spec of collectPlanWindowSpecs(plan)) {
+    const m = computeWindowMetrics(spec);
+    if (!m) continue;
+    out.push({
+      label: spec.label,
+      usedPercent: m.usedPercent,
+      resetsAt: spec.resetsAt ?? null,
+      cost: {
+        usedUsdCents: m.usedUsdCents,
+        limitUsdCents: m.limitUsdCents,
+      },
+    });
+  }
+  return out;
+}
+
+/**
+ * Convert a detected Command Code plan snapshot into `provider-usage.v1` windows.
+ */
+export function buildUsageV1Windows(plan: DetectedAccountPlan): UsageV1Window[] {
+  const out: UsageV1Window[] = [];
+  for (const spec of collectPlanWindowSpecs(plan)) {
+    const m = computeWindowMetrics(spec);
+    if (!m) continue;
+    out.push({
+      kind: spec.kind,
+      id: spec.id,
+      label: spec.label,
+      usedPercent: m.usedPercent,
+      resetsAt: spec.resetsAt ?? null,
+      model: null,
+      cost:
+        m.limitUsdCents > 0
+          ? { usedUsdCents: m.usedUsdCents, limitUsdCents: m.limitUsdCents }
+          : null,
+    });
+  }
+  return out;
+}
+
+export function formatUsageV1Resource(args: {
+  status: "ok" | "unauthenticated" | "error";
+  accountLabel?: string | null;
+  plan?: DetectedAccountPlan | undefined;
+  message?: string;
+}): UsageV1ResourceResponse {
+  if (args.status === "unauthenticated") {
+    return {
+      accountKey: null,
+      observedAt: Date.now(),
+      usage: {
+        status: "unauthenticated",
+        plan: null,
+        accountEmail: null,
+        planLabel: null,
+      },
+    };
+  }
+  if (args.status === "error" || !args.plan) {
+    return {
+      accountKey: null,
+      observedAt: Date.now(),
+      usage: {
+        status: "error",
+        plan: null,
+        accountEmail: args.plan?.accountEmail ?? args.accountLabel ?? null,
+        planLabel: args.plan?.planLabel ?? null,
+        message: args.message ?? "Failed to fetch Command Code account usage.",
+      },
+    };
+  }
+  return {
+    accountKey: null,
+    observedAt: Math.max(0, Math.floor(args.plan.checkedAt)),
+    usage: {
+      status: "ok",
+      plan: null,
+      accountEmail: args.plan.accountEmail ?? args.accountLabel ?? null,
+      planLabel: args.plan.planLabel ?? null,
+      windows: buildUsageV1Windows(args.plan),
+    },
+  };
 }
 
 export function formatUsageResult(args: {

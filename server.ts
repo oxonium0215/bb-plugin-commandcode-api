@@ -18,9 +18,15 @@ import {
 } from "./src/constants.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
 import { listVisionModelOptions } from "./src/models.js";
-import { detectAccountPlan, isPlanCacheFresh, type DetectedAccountPlan } from "./src/plan.js";
+import {
+  detectAccountPlan,
+  formatUsageV1Resource,
+  isPlanCacheFresh,
+  type DetectedAccountPlan,
+} from "./src/plan.js";
 import {
   hostRpcContract,
+  providerUsageV1RpcContract,
   serverRpcContract,
   type AccountView,
   type AccountsStatePayload,
@@ -798,6 +804,169 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
   });
+
+  bb.rpc.register(
+    providerUsageV1RpcContract,
+    {
+      "provider-usage.v1.listResources": async () => {
+        const enabledGui = accountStore
+          .list()
+          .filter((a) => a.enabled && a.apiKey.trim().length > 0);
+        const guiFingerprints = new Set(enabledGui.map((a) => fingerprintKey(a.apiKey)));
+        const disabledFingerprints = new Set(
+          accountStore
+            .list()
+            .filter((a) => !a.enabled && a.apiKey.trim().length > 0)
+            .map((a) => fingerprintKey(a.apiKey)),
+        );
+
+        const resources: Array<{
+          accountKey: string | null;
+          id: string;
+          providerId: string;
+          label: string;
+          scope: { kind: "shared" } | { kind: "host"; hostId: string; hostName: string };
+        }> = [];
+
+        for (const acct of enabledGui) {
+          resources.push({
+            accountKey: null,
+            id: `acct:${acct.id}`,
+            providerId: PROVIDER_ID,
+            label: acct.label || PROVIDER_DISPLAY_NAME,
+            scope: { kind: "shared" },
+          });
+        }
+
+        if (config.includeLocalAuth) {
+          let hosts: Awaited<ReturnType<typeof bb.sdk.hosts.list>> = [];
+          try {
+            hosts = await bb.sdk.hosts.list();
+          } catch {
+            hosts = [];
+          }
+          const activeHosts = hosts.filter(
+            (h) => h.status === "connected" && h.lifecycle.phase === "active",
+          );
+          for (const h of activeHosts) {
+            let localPresent = false;
+            let localFp: string | null = null;
+            try {
+              const snap = await hostClient.call(
+                "get_host_status",
+                { includeLocalAuth: true, baseURL: config.baseURL, skipNetwork: true },
+                { hostId: h.id, timeoutMs: 4_000 },
+              );
+              localPresent = snap.localAuth.present;
+              localFp = snap.localAuth.fingerprint;
+            } catch {
+              // If host status isn't reachable quickly, still expose when no GUI keys exist.
+              localPresent = enabledGui.length === 0;
+            }
+            const isDuplicateOrDisabled =
+              localFp !== null &&
+              (guiFingerprints.has(localFp) || disabledFingerprints.has(localFp));
+            if ((localPresent && !isDuplicateOrDisabled) || (enabledGui.length === 0 && !isDuplicateOrDisabled)) {
+              resources.push({
+                accountKey: null,
+                id: `host:${h.id}`,
+                providerId: PROVIDER_ID,
+                label: PROVIDER_DISPLAY_NAME,
+                scope: {
+                  kind: "host",
+                  hostId: h.id,
+                  hostName: h.name || h.id,
+                },
+              });
+            }
+          }
+        }
+
+        return {
+          ...(enabledGui.length > 0 ? { label: PROVIDER_DISPLAY_NAME } : {}),
+          resources,
+        };
+      },
+
+      "provider-usage.v1.getResource": async (input) => {
+        if (input.resourceId.startsWith("acct:")) {
+          const acctId = input.resourceId.slice("acct:".length);
+          const acct = accountStore.getById(acctId);
+          if (!acct || !acct.enabled || !acct.apiKey.trim()) {
+            return formatUsageV1Resource({ status: "unauthenticated" });
+          }
+          const fp = fingerprintKey(acct.apiKey);
+          let plan = serverPlanCache.get(fp);
+          if (input.refresh || !isPlanCacheFresh(plan)) {
+            const probe = await detectAccountPlan({
+              fingerprint: fp,
+              apiKey: acct.apiKey,
+              baseURL: config.baseURL,
+              http1: config.http1,
+            }).catch(() => ({ plan: null, unauthorized: false }));
+            if (probe.plan) {
+              serverPlanCache.set(fp, probe.plan);
+              plan = probe.plan;
+            } else if (probe.unauthorized && !plan) {
+              return formatUsageV1Resource({ status: "unauthenticated" });
+            } else if (!plan) {
+              return formatUsageV1Resource({
+                status: "error",
+                accountLabel: acct.label,
+              });
+            }
+          }
+          return formatUsageV1Resource({
+            status: "ok",
+            accountLabel: acct.label,
+            plan,
+          });
+        }
+
+        if (input.resourceId.startsWith("host:")) {
+          const hostId = input.resourceId.slice("host:".length);
+          try {
+            const snap = await hostClient.call(
+              "get_host_status",
+              {
+                includeLocalAuth: config.includeLocalAuth,
+                baseURL: config.baseURL,
+                refreshPlans: input.refresh,
+              },
+              { hostId, timeoutMs: 7_000 },
+            );
+            if (!config.includeLocalAuth || !snap.localAuth.present || !snap.localAuth.fingerprint) {
+              return formatUsageV1Resource({ status: "unauthenticated" });
+            }
+            const plan = snap.plans[snap.localAuth.fingerprint];
+            if (!plan) {
+              return formatUsageV1Resource({
+                status: "error",
+                accountLabel: snap.localAuth.label,
+              });
+            }
+            return formatUsageV1Resource({
+              status: "ok",
+              accountLabel: snap.localAuth.label,
+              plan,
+            });
+          } catch (err) {
+            return formatUsageV1Resource({
+              status: "error",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+
+        return formatUsageV1Resource({ status: "unauthenticated" });
+      },
+    },
+    {
+      experimental_discoverable: true,
+      experimental_description:
+        "Host-local and configured Command Code API account usage owned by commandcode-api.",
+    },
+  );
 
   bb.log.info(
     `Registered ${PROVIDER_ID} provider (http1=${config.http1}, accounts=${accountStore.list().length})`,

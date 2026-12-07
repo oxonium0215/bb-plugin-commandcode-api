@@ -545,7 +545,7 @@ export default experimental_defineHostEntry({
     get_host_status: async (input, context) => {
       const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
       const localAuth = readLocalAuthMetadata();
-      if (input.includeLocalAuth !== false && localAuth.present && localAuth.fingerprint) {
+      if (!input.skipNetwork && input.includeLocalAuth !== false && localAuth.present && localAuth.fingerprint) {
         const cached = store.getPlanInfo(localAuth.fingerprint);
         if (input.refreshPlans || !isPlanCacheFresh(cached)) {
           const localKey = readRawLocalAuthKey();
