@@ -10,6 +10,16 @@
 - Uses the active chat model for images when set to `Same as text model`, or routes image inputs (including `read_file` on images) to a configured Vision model.
 - Runs `read_file`, `write_file`, multi-hunk `edit_file`, `rg`-backed `grep`, `glob`, and `bash` inside the host process, alongside BB `dynamicTools`, `thread/resume`, `thread/fork`, and `plan` mode.
 
+## Screenshots
+
+### Model selector
+
+![Command Code API model selector](assets/model-selector.png)
+
+### Settings
+
+![Command Code API settings](assets/settings.png)
+
 ## Comparison with CLI + ACP subprocess
 
 An ACP wrapper spawns `cmd -p` on every prompt, whereas `bb-plugin-commandcode-api` handles turns inside BB's host bridge over HTTP/1.1:
