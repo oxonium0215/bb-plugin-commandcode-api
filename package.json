@@ -1,7 +1,7 @@
 {
   "name": "bb-plugin-commandcode-api",
-  "version": "0.4.2",
-  "description": "Fast in-process Command Code API provider for BB with HTTP/1.1 keep-alive and multi-account failover.",
+  "version": "0.4.3",
+  "description": "In-process Command Code API provider for BB with HTTP/1.1 keep-alive and multi-account failover.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -28,6 +28,16 @@
     "server": "./server.ts",
     "host": "./host.ts",
     "app": "./app.tsx"
+  },
+  "bbMarketplace": {
+    "category": "agents-and-providers",
+    "secondaryCategories": [
+      "token-usage-and-limits"
+    ],
+    "screenshots": [
+      "./assets/model-selector.png",
+      "./assets/settings.png"
+    ]
   },
   "scripts": {
     "build": "bb plugin build",
