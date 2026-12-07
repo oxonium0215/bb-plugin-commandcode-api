@@ -1,3 +1,4 @@
+import { providerUsageResultSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +15,15 @@ import { runAgentTurn, type LiveThreadSession } from "../src/agent.js";
 import { resolveCommandCodeAccountPool, resolveCommandCodeAuth } from "../src/auth.js";
 import { clientSchema, dropNullArguments, parseRetryAfterMs } from "../src/gateway.js";
 import { parseModelsMarkdown, pickBestVisionModel } from "../src/models.js";
-import { canPlanAccessModel, formatPlanLabel, getPlanMonthlyCapUsd, getPlanRank } from "../src/plan.js";
+import {
+  buildProviderUsageWindows,
+  canPlanAccessModel,
+  detectAccountPlan,
+  formatPlanLabel,
+  formatUsageResult,
+  getPlanMonthlyCapUsd,
+  getPlanRank,
+} from "../src/plan.js";
 import { ThreadSessionStore } from "../src/session-store.js";
 import { executeToolCall } from "../src/tools.js";
 import type { AccountsStatePayload } from "../src/shared-contract.js";
@@ -38,9 +47,9 @@ describe("bb-plugin-commandcode-api", () => {
   it("registers commandcode-api provider via BB plugin factory", async () => {
     const host = createFakePluginHost({ pluginId: "commandcode-api" });
     await plugin(host.bb);
-    expect(host.harness.inspection.registrations.providerRegistrations.map((p) => p.id)).toContain(
-      "commandcode-api",
-    );
+    const reg = host.harness.inspection.registrations.providerRegistrations.find((p) => p.id === "commandcode-api");
+    expect(reg?.id).toBe("commandcode-api");
+    expect(reg?.maintenance?.usage).toBe(true);
     await host.harness.lifecycle.dispose();
   });
 
@@ -515,6 +524,117 @@ describe("bb-plugin-commandcode-api", () => {
       expect(switches).toEqual([{ fromLabel: "First", toLabel: "Second" }]);
       expect(deltas.some((d) => (d as { kind?: string }).kind === "turn.boundary" && (d as { status?: string }).status === "completed")).toBe(true);
       expect(accountStore.getActiveFingerprint()).toBe(fingerprintKey("key_second"));
+    } finally {
+      server.close();
+    }
+  });
+
+  it("formats 5h, Weekly, and Monthly usage windows conforming to BB provider/usage schema", async () => {
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.startsWith("/v1/whoami")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ user: { email: "dev@example.com", userName: "dev" }, org: { id: "org_1" } }));
+        return;
+      }
+      if (req.url?.startsWith("/v1/billing/subscriptions")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: {
+              planId: "individual-goat",
+              status: "active",
+              currentPeriodEnd: "2026-12-31T23:59:59.000Z",
+            },
+          }),
+        );
+        return;
+      }
+      if (req.url?.startsWith("/v1/billing/credits")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            credits: {
+              purchasedCredits: 0,
+              freeCredits: 0,
+              monthlyCredits: 36.42,
+            },
+            windowLimits: {
+              fiveHour: { used: 0.81, cap: 14, resetsAt: "2026-12-08T06:00:00.000Z" },
+              weekly: { used: 2.12, cap: 35, resetsAt: "2026-12-14T00:00:00.000Z" },
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const baseURL = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const detected = await detectAccountPlan({
+        fingerprint: "fp_goat",
+        apiKey: "user_goat_test",
+        baseURL,
+        http1: true,
+      });
+      expect(detected.unauthorized).toBe(false);
+      expect(detected.plan).not.toBeNull();
+
+      const windows = buildProviderUsageWindows(detected.plan!);
+      expect(windows).toEqual([
+        {
+          label: "5h",
+          usedPercent: 5.8,
+          resetsAt: "2026-12-08T06:00:00.000Z",
+          cost: { usedUsdCents: 81, limitUsdCents: 1400 },
+        },
+        {
+          label: "Weekly",
+          usedPercent: 6.1,
+          resetsAt: "2026-12-14T00:00:00.000Z",
+          cost: { usedUsdCents: 212, limitUsdCents: 3500 },
+        },
+        {
+          label: "Monthly",
+          usedPercent: 48,
+          resetsAt: "2026-12-31T23:59:59.000Z",
+          cost: { usedUsdCents: 3358, limitUsdCents: 7000 },
+        },
+      ]);
+
+      const okResult = formatUsageResult({
+        accountCount: 1,
+        activeLabel: "Main",
+        activePlan: detected.plan!,
+      });
+      expect(providerUsageResultSchema.safeParse(okResult).success).toBe(true);
+      expect(okResult).toMatchObject({
+        supported: true,
+        usage: {
+          status: "ok",
+          accountEmail: "dev@example.com",
+          planLabel: "GOAT",
+        },
+      });
+
+      const unauthResult = formatUsageResult({
+        accountCount: 0,
+        activeLabel: null,
+        activePlan: undefined,
+      });
+      expect(providerUsageResultSchema.safeParse(unauthResult).success).toBe(true);
+      expect(unauthResult).toEqual({ supported: true, usage: { status: "unauthenticated" } });
+
+      const errResult = formatUsageResult({
+        accountCount: 1,
+        activeLabel: "Main",
+        activePlan: undefined,
+      });
+      expect(providerUsageResultSchema.safeParse(errResult).success).toBe(true);
+      expect(errResult).toMatchObject({ supported: true, usage: { status: "error" } });
     } finally {
       server.close();
     }

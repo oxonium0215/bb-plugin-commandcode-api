@@ -1,3 +1,4 @@
+import type { ProviderUsageResult, ProviderUsageWindow } from "@get-bb/plugin-sdk/provider-bridge";
 import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./constants.js";
 
@@ -11,10 +12,13 @@ export interface DetectedAccountPlan {
   hasExtraCredits: boolean;
   fiveHourUsedUsd: number | null;
   fiveHourCapUsd: number | null;
+  fiveHourResetsAt?: string | null;
   weeklyUsedUsd: number | null;
   weeklyCapUsd: number | null;
+  weeklyResetsAt?: string | null;
   monthlyUsedUsd: number | null;
   monthlyCapUsd: number | null;
+  monthlyResetsAt?: string | null;
   checkedAt: number;
 }
 
@@ -104,6 +108,20 @@ function asNumber(v: unknown): number | null {
 
 function asNonEmptyString(v: unknown): string | null {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+}
+
+function asIsoDateString(v: unknown): string | null {
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+    const ms = v > 1e12 ? v : v > 1e9 ? v * 1000 : NaN;
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  return null;
 }
 
 export function normalizePlanKey(rawPlan: string | null | undefined): string | null {
@@ -273,10 +291,19 @@ export async function detectAccountPlan(args: {
       hasExtraCredits: purchasedCredits > 0.001 || freeCredits > 0.001,
       fiveHourUsedUsd: asNumber(fiveHour?.used),
       fiveHourCapUsd: asNumber(fiveHour?.cap),
+      fiveHourResetsAt:
+        asIsoDateString(fiveHour?.resetsAt) ?? asIsoDateString(fiveHour?.resetAt),
       weeklyUsedUsd: asNumber(weekly?.used),
       weeklyCapUsd: asNumber(weekly?.cap),
+      weeklyResetsAt:
+        asIsoDateString(weekly?.resetsAt) ?? asIsoDateString(weekly?.resetAt),
       monthlyUsedUsd,
       monthlyCapUsd,
+      monthlyResetsAt:
+        asIsoDateString(subData?.currentPeriodEnd) ??
+        asIsoDateString(subData?.periodEnd) ??
+        asIsoDateString(creditsObj?.monthlyResetsAt) ??
+        asIsoDateString(creditsObj?.resetsAt),
       checkedAt: Date.now(),
     },
   };
@@ -297,4 +324,93 @@ export function isPlanCacheFresh(
     return false;
   }
   return true;
+}
+
+function makeCostWindow(args: {
+  label: string;
+  usedUsd: number | null;
+  capUsd: number | null;
+  resetsAt?: string | null;
+}): ProviderUsageWindow | null {
+  if (args.usedUsd === null || args.capUsd === null) return null;
+  const used = Math.max(0, args.usedUsd);
+  const cap = Math.max(0, args.capUsd);
+  const usedPercent =
+    cap > 0
+      ? Math.min(100, Math.max(0, Math.round((used / cap) * 1000) / 10))
+      : used > 0
+        ? 100
+        : 0;
+  return {
+    label: args.label,
+    usedPercent,
+    resetsAt: args.resetsAt ?? null,
+    cost: {
+      usedUsdCents: Math.round(used * 100),
+      limitUsdCents: Math.round(cap * 100),
+    },
+  };
+}
+
+/**
+ * Convert a detected Command Code plan snapshot into BB `provider/usage` windows.
+ */
+export function buildProviderUsageWindows(plan: DetectedAccountPlan): ProviderUsageWindow[] {
+  const candidates = [
+    makeCostWindow({
+      label: "5h",
+      usedUsd: plan.fiveHourUsedUsd,
+      capUsd: plan.fiveHourCapUsd,
+      resetsAt: plan.fiveHourResetsAt,
+    }),
+    makeCostWindow({
+      label: "Weekly",
+      usedUsd: plan.weeklyUsedUsd,
+      capUsd: plan.weeklyCapUsd,
+      resetsAt: plan.weeklyResetsAt,
+    }),
+    makeCostWindow({
+      label: "Monthly",
+      usedUsd: plan.monthlyUsedUsd,
+      capUsd: plan.monthlyCapUsd,
+      resetsAt: plan.monthlyResetsAt,
+    }),
+  ];
+  return candidates.filter((w): w is ProviderUsageWindow => w !== null);
+}
+
+export function formatUsageResult(args: {
+  accountCount: number;
+  activeLabel: string | null;
+  activePlan: DetectedAccountPlan | undefined;
+  unauthorized?: boolean;
+}): ProviderUsageResult {
+  if (args.accountCount === 0 || args.unauthorized) {
+    return { supported: true, usage: { status: "unauthenticated" } };
+  }
+  if (!args.activePlan) {
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        accountEmail: args.activeLabel,
+        planLabel: null,
+        message: "Failed to fetch Command Code account usage.",
+      },
+    };
+  }
+  const windows = buildProviderUsageWindows(args.activePlan);
+  const planLabel =
+    args.accountCount > 1
+      ? [args.activePlan.planLabel, args.activeLabel].filter(Boolean).join(" · ") || null
+      : args.activePlan.planLabel ?? null;
+  return {
+    supported: true,
+    usage: {
+      status: "ok",
+      accountEmail: args.activePlan.accountEmail ?? args.activeLabel ?? null,
+      planLabel,
+      windows,
+    },
+  };
 }

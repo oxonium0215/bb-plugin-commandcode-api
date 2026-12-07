@@ -43,7 +43,7 @@ import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
 import { listAccessibleModels, toAvailableModels } from "./src/models.js";
-import { detectAccountPlan, isPlanCacheFresh } from "./src/plan.js";
+import { detectAccountPlan, formatUsageResult, isPlanCacheFresh } from "./src/plan.js";
 import { ThreadSessionStore } from "./src/session-store.js";
 import { hostRpcContract } from "./src/shared-contract.js";
 
@@ -90,6 +90,58 @@ function defaultTotalUsage() {
     outputTokens: 0,
     reasoningOutputTokens: 0,
     totalTokens: 0,
+  };
+}
+
+async function resolveMaintenanceAccountContext(
+  params: { envVars?: Record<string, string>; providerOptions?: unknown },
+  opts?: { maxAgeMs?: number },
+) {
+  const rawOpts = params.providerOptions as Record<string, unknown> | undefined;
+  const baseURL =
+    typeof rawOpts?.baseURL === "string" && rawOpts.baseURL.trim()
+      ? rawOpts.baseURL.trim()
+      : DEFAULT_BASE_URL;
+  const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
+  const includeLocalAuth =
+    typeof rawOpts?.includeLocalAuth === "boolean" ? rawOpts.includeLocalAuth : true;
+  const pool = resolveCommandCodeAccountPool({
+    envVars: params.envVars,
+    includeLocalAuth,
+  });
+  const acctStore = getAccountStore();
+  await ensureAccountPlans({
+    accounts: pool.accounts,
+    accountStore: acctStore,
+    baseURL,
+    http1,
+    maxAgeMs: opts?.maxAgeMs,
+  });
+  const now = Date.now();
+  const readyAccounts = pool.accounts.filter(
+    (acc) => acctStore.getSummary(acc, now).status === "ready",
+  );
+  const activeFp = acctStore.getActiveFingerprint();
+  const activeAcc =
+    pool.accounts.find((acc) => acc.fingerprint === activeFp) ??
+    readyAccounts[0] ??
+    pool.accounts[0] ??
+    null;
+  const activePlan = activeAcc ? acctStore.getPlanInfo(activeAcc.fingerprint) : undefined;
+  const detectedPlans = pool.accounts
+    .map((acc) => acctStore.getPlanInfo(acc.fingerprint)?.planLabel)
+    .filter((lbl): lbl is string => Boolean(lbl));
+  const uniquePlans = Array.from(new Set(detectedPlans));
+  return {
+    baseURL,
+    http1,
+    pool,
+    acctStore,
+    now,
+    readyAccounts,
+    activeAcc,
+    activePlan,
+    uniquePlans,
   };
 }
 
@@ -158,40 +210,15 @@ async function handleRequest(request: { id: string | number; method: string; par
     case BRIDGE_REQUEST_METHODS.providerHealth: {
       const parsed = providerMaintenanceParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
-      const rawOpts = parsed.data.providerOptions as Record<string, unknown> | undefined;
-      const baseURL =
-        typeof rawOpts?.baseURL === "string" && rawOpts.baseURL.trim()
-          ? rawOpts.baseURL.trim()
-          : DEFAULT_BASE_URL;
-      const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
-      const includeLocalAuth =
-        typeof rawOpts?.includeLocalAuth === "boolean" ? rawOpts.includeLocalAuth : true;
-      const pool = resolveCommandCodeAccountPool({
-        envVars: parsed.data.envVars,
-        includeLocalAuth,
-      });
-      const acctStore = getAccountStore();
-      await ensureAccountPlans({
-        accounts: pool.accounts,
-        accountStore: acctStore,
-        baseURL,
-        http1,
-      });
-      const now = Date.now();
-      const readyAccounts = pool.accounts.filter(
-        (acc) => acctStore.getSummary(acc, now).status === "ready",
-      );
-      const activeFp = acctStore.getActiveFingerprint();
-      const activeAcc =
-        pool.accounts.find((acc) => acc.fingerprint === activeFp) ??
-        readyAccounts[0] ??
-        pool.accounts[0] ??
-        null;
-      const activePlan = activeAcc ? acctStore.getPlanInfo(activeAcc.fingerprint) : undefined;
-      const detectedPlans = pool.accounts
-        .map((acc) => acctStore.getPlanInfo(acc.fingerprint)?.planLabel)
-        .filter((lbl): lbl is string => Boolean(lbl));
-      const uniquePlans = Array.from(new Set(detectedPlans));
+      const {
+        pool,
+        acctStore,
+        now,
+        readyAccounts,
+        activeAcc,
+        activePlan,
+        uniquePlans,
+      } = await resolveMaintenanceAccountContext(parsed.data);
 
       let statusMessage: string;
       if (pool.accounts.length === 0) {
@@ -215,7 +242,7 @@ async function handleRequest(request: { id: string | number; method: string; par
           status: pool.accounts.length > 0 ? "ready" : "unauthenticated",
           statusMessage,
           accountEmail: activePlan?.accountEmail ?? activeAcc?.label ?? null,
-          planLabel: activePlan?.planLabel ?? uniquePlans[0] ?? "Go",
+          planLabel: activePlan?.planLabel ?? uniquePlans[0] ?? null,
           installedVersion: `direct-${CC_VERSION}`,
           minimumSupportedVersion: null,
           canInstall: false,
@@ -229,7 +256,33 @@ async function handleRequest(request: { id: string | number; method: string; par
     case BRIDGE_REQUEST_METHODS.providerUsage: {
       const parsed = providerMaintenanceParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
-      io.sendResult(request.id, { supported: false });
+      const { baseURL, http1, pool, acctStore, activeAcc, activePlan } =
+        await resolveMaintenanceAccountContext(parsed.data, { maxAgeMs: 15_000 });
+      let finalPlan = activePlan;
+      let unauthorized = false;
+      if (pool.accounts.length > 0 && !finalPlan && activeAcc) {
+        const probe = await detectAccountPlan({
+          fingerprint: activeAcc.fingerprint,
+          apiKey: activeAcc.apiKey,
+          baseURL,
+          http1,
+        }).catch(() => ({ plan: null, unauthorized: false }));
+        if (probe.plan) {
+          acctStore.setPlanInfo(probe.plan);
+          finalPlan = probe.plan;
+        } else if (probe.unauthorized) {
+          unauthorized = true;
+        }
+      }
+      io.sendResult(
+        request.id,
+        formatUsageResult({
+          accountCount: pool.accounts.length,
+          activeLabel: activeAcc?.label ?? null,
+          activePlan: finalPlan,
+          unauthorized,
+        }),
+      );
       return;
     }
 

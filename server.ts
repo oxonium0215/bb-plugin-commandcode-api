@@ -514,7 +514,7 @@ export default async function plugin(bb: BbPluginApi) {
       iconTint: { light: "#1F2937", dark: "#E5E7EB" },
     },
     experimental_visibility: "always",
-    maintenance: { health: true, usage: false, installation: false },
+    maintenance: { health: true, usage: true, installation: false },
     capabilities: {
       supportsServiceTier: false,
       supportsNativeUserQuestion: false,
