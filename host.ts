@@ -1,0 +1,574 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+import {
+  BRIDGE_JSON_RPC_ERRORS,
+  BRIDGE_REQUEST_METHODS,
+  PROVIDER_BRIDGE_PROTOCOL_VERSION,
+  THREAD_DELTA_GRAMMAR_V3,
+  THREAD_DELTA_NOTIFICATION_METHOD,
+  createBridgeIo,
+  createBridgeLineHandler,
+  createPendingToolCallTracker,
+  decodeBridgeJsonRpcResponse,
+  experimental_defineProviderBridge,
+  initializeParamsSchema,
+  modelListParamsSchema,
+  providerMaintenanceParamsSchema,
+  runBridgeRequest,
+  skillsConfigureParamsSchema,
+  threadDiscardParamsSchema,
+  threadForkParamsSchema,
+  threadResumeParamsSchema,
+  threadStartParamsSchema,
+  threadStopParamsSchema,
+  turnStartParamsSchema,
+  turnSteerParamsSchema,
+  type BridgeErrorData,
+  type BridgeJsonRpcResponse,
+  type JsonRpcMessage,
+  type ThreadDelta,
+} from "@get-bb/plugin-sdk/provider-bridge";
+import { z } from "zod";
+import {
+  AccountStateStore,
+  ensureAccountPlans,
+  fingerprintKey,
+  resolveSharedStateFile,
+} from "./src/account-state.js";
+import { runAgentTurn, type LiveThreadSession } from "./src/agent.js";
+import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth.js";
+import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
+import { probeGatewayApiKey } from "./src/gateway.js";
+import { listAccessibleModels, toAvailableModels } from "./src/models.js";
+import { detectAccountPlan, isPlanCacheFresh } from "./src/plan.js";
+import { ThreadSessionStore } from "./src/session-store.js";
+import { hostRpcContract } from "./src/shared-contract.js";
+
+const requestEnvelopeSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: z.union([z.string(), z.number()]),
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+
+const io = createBridgeIo<JsonRpcMessage>();
+const sendNotification = (method: string, params: unknown) => {
+  io.send({ jsonrpc: "2.0", method, params } as unknown as JsonRpcMessage);
+};
+
+const emitDeltas = (threadId: string, deltas: ThreadDelta[]) => {
+  if (deltas.length === 0) return;
+  sendNotification(THREAD_DELTA_NOTIFICATION_METHOD, { threadId, deltas });
+};
+
+const toolCallTracker = createPendingToolCallTracker({
+  sendToolCall: (request) => io.send(request as unknown as JsonRpcMessage),
+});
+
+let bridgeDataDir: string = process.cwd();
+let sessionStore: ThreadSessionStore | null = null;
+let accountStateStore: AccountStateStore | null = null;
+const liveSessions = new Map<string, LiveThreadSession>();
+
+function getStore(): ThreadSessionStore {
+  sessionStore ??= new ThreadSessionStore(bridgeDataDir);
+  return sessionStore;
+}
+
+function getAccountStore(): AccountStateStore {
+  accountStateStore ??= new AccountStateStore(resolveSharedStateFile(bridgeDataDir));
+  return accountStateStore;
+}
+
+function defaultTotalUsage() {
+  return {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+function sendZodError(id: string | number, method: string, error: z.ZodError) {
+  io.sendError(
+    id,
+    BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
+    `Invalid params for "${method}": ${error.issues.map((i) => i.message).join("; ")}`,
+  );
+}
+
+async function handleRequest(request: { id: string | number; method: string; params?: unknown }) {
+  switch (request.method) {
+    case BRIDGE_REQUEST_METHODS.initialize: {
+      const parsed = initializeParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      io.sendResult(request.id, {
+        ok: true,
+        protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
+        capabilities: {
+          sessionRestore: true,
+          threadArchive: false,
+          threadRename: false,
+          threadGoalClear: false,
+          fork: "tip",
+          approvalEnforcedBy: "runtime",
+          grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
+          steerMode: "queue",
+          skills: { configure: false },
+          commands: { list: false },
+        },
+      });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.modelList: {
+      const parsed = modelListParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const rawOpts = (parsed.data as Record<string, unknown>).providerOptions as
+        | Record<string, unknown>
+        | undefined;
+      const baseURL =
+        typeof rawOpts?.baseURL === "string" && rawOpts.baseURL.trim()
+          ? rawOpts.baseURL.trim()
+          : DEFAULT_BASE_URL;
+      const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
+      const includeLocalAuth =
+        typeof rawOpts?.includeLocalAuth === "boolean" ? rawOpts.includeLocalAuth : true;
+      const pool = resolveCommandCodeAccountPool({
+        envVars: parsed.data.envVars,
+        includeLocalAuth,
+      });
+      const plans = await ensureAccountPlans({
+        accounts: pool.accounts,
+        accountStore: getAccountStore(),
+        baseURL,
+        http1,
+      });
+      const models = toAvailableModels(
+        await listAccessibleModels({ baseURL, accountPlans: plans }),
+      );
+      io.sendResult(request.id, { models, selectedOnlyModels: [] });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.providerHealth: {
+      const parsed = providerMaintenanceParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const rawOpts = parsed.data.providerOptions as Record<string, unknown> | undefined;
+      const baseURL =
+        typeof rawOpts?.baseURL === "string" && rawOpts.baseURL.trim()
+          ? rawOpts.baseURL.trim()
+          : DEFAULT_BASE_URL;
+      const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
+      const includeLocalAuth =
+        typeof rawOpts?.includeLocalAuth === "boolean" ? rawOpts.includeLocalAuth : true;
+      const pool = resolveCommandCodeAccountPool({
+        envVars: parsed.data.envVars,
+        includeLocalAuth,
+      });
+      const acctStore = getAccountStore();
+      await ensureAccountPlans({
+        accounts: pool.accounts,
+        accountStore: acctStore,
+        baseURL,
+        http1,
+      });
+      const now = Date.now();
+      const readyAccounts = pool.accounts.filter(
+        (acc) => acctStore.getSummary(acc, now).status === "ready",
+      );
+      const activeFp = acctStore.getActiveFingerprint();
+      const activeAcc =
+        pool.accounts.find((acc) => acc.fingerprint === activeFp) ??
+        readyAccounts[0] ??
+        pool.accounts[0] ??
+        null;
+      const activePlan = activeAcc ? acctStore.getPlanInfo(activeAcc.fingerprint) : undefined;
+      const detectedPlans = pool.accounts
+        .map((acc) => acctStore.getPlanInfo(acc.fingerprint)?.planLabel)
+        .filter((lbl): lbl is string => Boolean(lbl));
+      const uniquePlans = Array.from(new Set(detectedPlans));
+
+      let statusMessage: string;
+      if (pool.accounts.length === 0) {
+        statusMessage =
+          "Missing Command Code API key (add keys in plugin settings or run `cmd login`).";
+      } else if (pool.accounts.length === 1) {
+        const s = acctStore.getSummary(pool.accounts[0]!, now);
+        const planSuffix = activePlan?.planLabel ? ` · ${activePlan.planLabel}` : "";
+        statusMessage =
+          s.status === "ready"
+            ? `Ready (${pool.accounts[0]!.label}${planSuffix})`
+            : `Account on cooldown (${s.status}: ${s.cooldownReason ?? "limited"})`;
+      } else {
+        const planNote = uniquePlans.length > 0 ? ` [${uniquePlans.join("/")}]` : "";
+        statusMessage = `Ready (${readyAccounts.length}/${pool.accounts.length} accounts ready${planNote}${activeAcc ? `, active: ${activeAcc.label}` : ""})`;
+      }
+
+      io.sendResult(request.id, {
+        supported: true,
+        health: {
+          status: pool.accounts.length > 0 ? "ready" : "unauthenticated",
+          statusMessage,
+          accountEmail: activePlan?.accountEmail ?? activeAcc?.label ?? null,
+          planLabel: activePlan?.planLabel ?? uniquePlans[0] ?? "Go",
+          installedVersion: `direct-${CC_VERSION}`,
+          minimumSupportedVersion: null,
+          canInstall: false,
+          canUpdate: false,
+          loginCommand: "cmd login",
+        },
+      });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.providerUsage: {
+      const parsed = providerMaintenanceParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      io.sendResult(request.id, { supported: false });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.threadStart: {
+      const parsed = threadStartParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const p = parsed.data;
+      const providerThreadId = `ccapi_${randomUUID().replace(/-/g, "")}`;
+      const session: LiveThreadSession = {
+        threadId: p.threadId,
+        providerThreadId,
+        cwd: p.cwd,
+        options: p.options,
+        dynamicTools: [...(p.dynamicTools ?? [])],
+        disallowedTools: new Set(p.disallowedTools ?? []),
+        messages: [],
+        totalUsage: defaultTotalUsage(),
+        activeAbort: null,
+        running: false,
+        queuedSteers: [],
+      };
+      liveSessions.set(p.threadId, session);
+      getStore().save({
+        providerThreadId,
+        cwd: p.cwd,
+        model: p.options.model,
+        reasoningLevel: p.options.reasoningLevel,
+        messages: [],
+        totalUsage: session.totalUsage,
+      });
+      io.sendResult(request.id, { providerThreadId, sessionRestorable: true });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.threadResume: {
+      const parsed = threadResumeParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const p = parsed.data;
+      const stored = getStore().load(p.providerThreadId);
+      const session: LiveThreadSession = {
+        threadId: p.threadId,
+        providerThreadId: p.providerThreadId,
+        cwd: p.cwd || stored?.cwd || process.cwd(),
+        options: p.options,
+        dynamicTools: [...(p.dynamicTools ?? [])],
+        disallowedTools: new Set(p.disallowedTools ?? []),
+        messages: stored ? [...stored.messages] : [],
+        totalUsage: stored?.totalUsage ?? defaultTotalUsage(),
+        activeAbort: null,
+        running: false,
+        queuedSteers: [],
+      };
+      liveSessions.set(p.threadId, session);
+      io.sendResult(request.id, {
+        providerThreadId: p.providerThreadId,
+        sessionRestorable: stored !== null,
+      });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.threadFork: {
+      const parsed = threadForkParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const p = parsed.data;
+      if (p.sourceProviderCheckpointId !== undefined) {
+        io.sendError(
+          request.id,
+          BRIDGE_JSON_RPC_ERRORS.FORK_CHECKPOINT_UNSUPPORTED,
+          "Checkpoint fork is not supported by commandcode-api.",
+        );
+        return;
+      }
+      const sourceLive = Array.from(liveSessions.values()).find(
+        (s) => s.providerThreadId === p.sourceProviderThreadId,
+      );
+      const sourceStored = sourceLive ?? getStore().load(p.sourceProviderThreadId);
+      const providerThreadId = `ccapi_${randomUUID().replace(/-/g, "")}`;
+      const clonedMessages = sourceStored ? structuredClone(sourceStored.messages) : [];
+      const clonedUsage = sourceStored ? { ...sourceStored.totalUsage } : defaultTotalUsage();
+      const session: LiveThreadSession = {
+        threadId: p.threadId,
+        providerThreadId,
+        cwd: p.cwd,
+        options: p.options,
+        dynamicTools: [...(p.dynamicTools ?? [])],
+        disallowedTools: new Set(p.disallowedTools ?? []),
+        messages: clonedMessages,
+        totalUsage: clonedUsage,
+        activeAbort: null,
+        running: false,
+        queuedSteers: [],
+      };
+      liveSessions.set(p.threadId, session);
+      getStore().save({
+        providerThreadId,
+        cwd: p.cwd,
+        model: p.options.model,
+        reasoningLevel: p.options.reasoningLevel,
+        messages: clonedMessages,
+        totalUsage: clonedUsage,
+      });
+      io.sendResult(request.id, { providerThreadId, sessionRestorable: true });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.turnStart: {
+      const parsed = turnStartParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const p = parsed.data;
+      let session = liveSessions.get(p.threadId);
+      if (!session) {
+        const stored = getStore().load(p.providerThreadId);
+        session = {
+          threadId: p.threadId,
+          providerThreadId: p.providerThreadId,
+          cwd: stored?.cwd ?? process.cwd(),
+          options: p.options,
+          dynamicTools: [],
+          disallowedTools: new Set(),
+          messages: stored ? [...stored.messages] : [],
+          totalUsage: stored?.totalUsage ?? defaultTotalUsage(),
+          activeAbort: null,
+          running: false,
+          queuedSteers: [],
+        };
+        liveSessions.set(p.threadId, session);
+      }
+      if (session.running) {
+        io.sendError(request.id, -32000, "A turn is already active on this thread.");
+        return;
+      }
+
+      emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
+      io.sendResult(request.id, { threadId: p.threadId });
+
+      void runAgentTurn({
+        session,
+        input: p.input,
+        options: p.options,
+        store: getStore(),
+        toolCallTracker,
+        emit: emitDeltas,
+        accountStore: getAccountStore(),
+      });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.turnSteer: {
+      const parsed = turnSteerParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const p = parsed.data;
+      const session = liveSessions.get(p.threadId);
+      if (!session || !session.running) {
+        const msg = "No active turn to steer.";
+        const data: BridgeErrorData = {
+          recovery: { kind: "staleTurn", message: msg, retryable: false },
+        };
+        io.sendError(request.id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, msg, data);
+        return;
+      }
+      session.queuedSteers.push(p.input);
+      emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
+      io.sendResult(request.id, { threadId: p.threadId });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.threadStop: {
+      const parsed = threadStopParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const session = liveSessions.get(parsed.data.threadId);
+      if (session) {
+        session.activeAbort?.abort();
+        toolCallTracker.resolvePendingToolCalls(session, "Turn stopped");
+        if (parsed.data.intent === "release") {
+          liveSessions.delete(parsed.data.threadId);
+        }
+      }
+      io.sendResult(request.id, { ok: true });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.threadDiscard: {
+      const parsed = threadDiscardParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      const session = liveSessions.get(parsed.data.threadId);
+      session?.activeAbort?.abort();
+      liveSessions.delete(parsed.data.threadId);
+      io.sendResult(request.id, { ok: true });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.skillsConfigure: {
+      const parsed = skillsConfigureParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      io.sendResult(request.id, { ok: true });
+      return;
+    }
+
+    default:
+      io.sendError(
+        request.id,
+        BRIDGE_JSON_RPC_ERRORS.METHOD_NOT_FOUND,
+        `Unknown method "${request.method}"`,
+      );
+  }
+}
+
+const handleLine = createBridgeLineHandler({
+  handleParsedMessage: (parsed: unknown) => {
+    const resp: BridgeJsonRpcResponse | null = decodeBridgeJsonRpcResponse(parsed);
+    if (resp && toolCallTracker.handleToolCallResponse(resp)) {
+      return;
+    }
+    const req = requestEnvelopeSchema.safeParse(parsed);
+    if (!req.success) return;
+    runBridgeRequest({
+      request: req.data,
+      handleRequest,
+      sendError: io.sendError,
+    });
+  },
+});
+
+function shutdownAll() {
+  for (const session of liveSessions.values()) {
+    session.activeAbort?.abort();
+  }
+  liveSessions.clear();
+  process.exit(0);
+}
+
+export const experimental_providerBridge = experimental_defineProviderBridge({
+  start: (ctx) => {
+    bridgeDataDir = ctx.dataDir;
+    sessionStore = new ThreadSessionStore(ctx.dataDir);
+    accountStateStore = new AccountStateStore(resolveSharedStateFile(ctx.dataDir));
+  },
+  handleLine,
+  onClose: shutdownAll,
+  onSigterm: shutdownAll,
+  onSigint: shutdownAll,
+});
+
+function readRawLocalAuthKey(): string | null {
+  try {
+    const parsed = JSON.parse(
+      readFileSync(join(homedir(), ".commandcode", "auth.json"), "utf8"),
+    ) as { apiKey?: unknown };
+    return typeof parsed.apiKey === "string" && parsed.apiKey.trim().length > 0
+      ? parsed.apiKey.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export default experimental_defineHostEntry({
+  contract: hostRpcContract,
+  handlers: {
+    get_host_status: async (input, context) => {
+      const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
+      const localAuth = readLocalAuthMetadata();
+      if (input.includeLocalAuth !== false && localAuth.present && localAuth.fingerprint) {
+        const cached = store.getPlanInfo(localAuth.fingerprint);
+        if (input.refreshPlans || !isPlanCacheFresh(cached)) {
+          const localKey = readRawLocalAuthKey();
+          if (localKey) {
+            const detected = await detectAccountPlan({
+              fingerprint: localAuth.fingerprint,
+              apiKey: localKey,
+              baseURL: input.baseURL || DEFAULT_BASE_URL,
+            }).catch(() => ({ plan: null, unauthorized: false }));
+            if (detected.plan) {
+              store.setPlanInfo(detected.plan);
+            }
+          }
+        }
+      }
+      return {
+        localAuth,
+        activeFingerprint: store.getActiveFingerprint(),
+        updatedAt: store.getUpdatedAt(),
+        entries: { ...store.getAllEntries() },
+        plans: { ...store.getAllPlans() },
+      };
+    },
+    reset_cooldowns: async (input, context) => {
+      const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
+      store.resetCooldowns(input.fingerprint);
+      return { ok: true };
+    },
+    test_account: async (input, context) => {
+      const key = input.apiKey?.trim() || (input.useLocalAuth ? readRawLocalAuthKey() : null);
+      if (!key) {
+        return {
+          ok: false,
+          status: "unauthorized" as const,
+          message: "No API key provided or found in local auth.json.",
+          fingerprint: null,
+          plan: null,
+        };
+      }
+      const fp = fingerprintKey(key);
+      const baseURL = input.baseURL || DEFAULT_BASE_URL;
+      const http1 = input.http1 ?? true;
+      const [res, planOutcome] = await Promise.all([
+        probeGatewayApiKey({ apiKey: key, baseURL, http1 }),
+        detectAccountPlan({ fingerprint: fp, apiKey: key, baseURL, http1 }).catch(() => ({
+          plan: null,
+          unauthorized: false,
+        })),
+      ]);
+      const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
+      if (planOutcome.plan) {
+        store.setPlanInfo(planOutcome.plan);
+      }
+      if (res.ok) {
+        store.markSuccess(fp);
+      } else {
+        const category =
+          res.status === "unauthorized"
+            ? "unauthorized"
+            : res.status === "exhausted"
+              ? "budget-exceeded"
+              : res.status === "rate-limit"
+                ? "rate-limit"
+                : "unknown";
+        if (category !== "unknown") {
+          store.markFailure(fp, { category, message: res.message });
+        }
+      }
+      const planLabelNote = planOutcome.plan?.planLabel ? ` (Plan: ${planOutcome.plan.planLabel})` : "";
+      return {
+        ok: res.ok,
+        status: res.status,
+        message: res.ok ? `${res.message}${planLabelNote}` : res.message,
+        fingerprint: fp,
+        plan: planOutcome.plan,
+      };
+    },
+  },
+});

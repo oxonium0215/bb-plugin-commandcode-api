@@ -1,0 +1,810 @@
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type {
+  BridgeExecutionOptions,
+  DynamicTool,
+  PromptInput,
+  ThreadDelta,
+} from "@get-bb/plugin-sdk/provider-bridge";
+import { mimeTypeFromExtension } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  AccountStateStore,
+  ensureAccountPlans,
+  maskApiKey,
+  type AccountCandidate,
+  type AccountStrategy,
+} from "./account-state.js";
+import { resolveCommandCodeAccountPool } from "./auth.js";
+import { DEFAULT_BASE_URL, DEFAULT_MAX_TURNS } from "./constants.js";
+import {
+  GatewayError,
+  isAccountSwitchableCategory,
+  sanitizeToolCallId,
+  streamGatewayGenerate,
+  type GatewayContentBlock,
+  type GatewayMessage,
+  type GatewayUsage,
+} from "./gateway.js";
+import {
+  listAccessibleModels,
+  pickBestVisionModel,
+  resolveModelInfo,
+  type DiscoveredModel,
+} from "./models.js";
+import type { StoredThreadState, ThreadSessionStore } from "./session-store.js";
+import {
+  buildToolDefinitions,
+  executeToolCall,
+  isReadOnlyToolName,
+  type PendingToolCallTracker,
+  type ToolRunContext,
+} from "./tools.js";
+import {
+  describeImageWithVisionModel,
+  inferImageMimeType,
+  MAX_VISION_IMAGE_BYTES,
+} from "./vision.js";
+
+const BASE_SYSTEM_PROMPT = [
+  "You are a fast, precise software engineering agent running directly inside BB.",
+  "Use the provided tools (read_file, write_file, edit_file, grep, glob, bash) to inspect codebases and implement verified changes.",
+  "Prefer grep/glob and ranged read_file slices over reading huge files completely.",
+  "Use edit_file with multiple hunks when updating several blocks in one file.",
+  "Only report file paths, symbols, behaviors, and test outputs directly observed from tool results.",
+].join("\n");
+
+export interface LiveThreadSession {
+  threadId: string;
+  providerThreadId: string;
+  cwd: string;
+  options: BridgeExecutionOptions;
+  dynamicTools: DynamicTool[];
+  disallowedTools: Set<string>;
+  messages: GatewayMessage[];
+  totalUsage: StoredThreadState["totalUsage"];
+  activeAbort: AbortController | null;
+  running: boolean;
+  queuedSteers: PromptInput[][];
+}
+
+export type EmitDeltasFn = (threadId: string, deltas: ThreadDelta[]) => void;
+
+function readProviderOptString(opts: Record<string, unknown> | undefined, key: string): string | undefined {
+  const v = opts?.[key];
+  return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+function readProviderOptBool(opts: Record<string, unknown> | undefined, key: string, fallback: boolean): boolean {
+  const v = opts?.[key];
+  return typeof v === "boolean" ? v : fallback;
+}
+
+function readProviderOptNumber(opts: Record<string, unknown> | undefined, key: string, fallback: number): number {
+  const v = opts?.[key];
+  return typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback;
+}
+
+function buildSystemPrompt(session: LiveThreadSession): string {
+  const extra = session.options.instructions?.trim();
+  const planNote =
+    session.options.promptMode === "plan"
+      ? "\n\n[Plan mode] Analyze and propose a clear plan before modifying files unless explicitly asked to execute."
+      : "";
+  const cwdLine = `\nWorkspace root: ${session.cwd}`;
+  return extra
+    ? `${BASE_SYSTEM_PROMPT}${cwdLine}${planNote}\n\n${extra}`
+    : `${BASE_SYSTEM_PROMPT}${cwdLine}${planNote}`;
+}
+
+export function promptInputToGatewayUserMessage(
+  input: readonly PromptInput[],
+  imageCapable: boolean,
+): GatewayMessage {
+  const parts: Array<{ type: "text"; text: string } | { type: "image"; image: string; mimeType: string }> = [];
+
+  for (const item of input) {
+    if (item.type === "text") {
+      if (item.text.length > 0) parts.push({ type: "text", text: item.text });
+    } else if (item.type === "localFile") {
+      parts.push({ type: "text", text: `\n[attached file: ${item.path}]` });
+    } else if (item.type === "localImage") {
+      if (imageCapable) {
+        try {
+          const bytes = readFileSync(item.path);
+          const mimeType = mimeTypeFromExtension(item.path) || "image/png";
+          parts.push({
+            type: "image",
+            image: `data:${mimeType};base64,${bytes.toString("base64")}`,
+            mimeType,
+          });
+          continue;
+        } catch {
+          // Fall back to path reference if file unreadable.
+        }
+      }
+      parts.push({ type: "text", text: `\n[image path: ${item.path}]` });
+    } else if (item.type === "image") {
+      parts.push({ type: "text", text: `\n[image url: ${item.url}]` });
+    }
+  }
+
+  if (parts.length === 0) {
+    return { role: "user", content: "" };
+  }
+  if (parts.every((p) => p.type === "text")) {
+    return { role: "user", content: parts.map((p) => p.text).join("\n") };
+  }
+  return { role: "user", content: parts };
+}
+
+function addUsage(
+  total: StoredThreadState["totalUsage"],
+  step: GatewayUsage,
+): StoredThreadState["totalUsage"] {
+  total.inputTokens += step.inputTokens;
+  total.cachedInputTokens += step.cacheReadTokens;
+  total.outputTokens += step.outputTokens;
+  total.reasoningOutputTokens += step.reasoningTokens;
+  total.totalTokens += step.inputTokens + step.cacheReadTokens + step.outputTokens;
+  return total;
+}
+
+function readAccountStrategy(
+  opts: Record<string, unknown> | undefined,
+  envVars: Record<string, string | undefined> | undefined,
+): AccountStrategy {
+  const fromOpt = opts?.accountStrategy;
+  if (fromOpt === "round-robin" || fromOpt === "failover") return fromOpt;
+  const fromEnv =
+    envVars?.COMMANDCODE_ACCOUNT_STRATEGY ?? process.env.COMMANDCODE_ACCOUNT_STRATEGY;
+  return fromEnv === "round-robin" ? "round-robin" : "failover";
+}
+
+function readIncludeLocalAuth(
+  opts: Record<string, unknown> | undefined,
+  envVars: Record<string, string | undefined> | undefined,
+): boolean {
+  const fromOpt = opts?.includeLocalAuth;
+  if (typeof fromOpt === "boolean") return fromOpt;
+  const fromEnv =
+    envVars?.COMMANDCODE_INCLUDE_LOCAL_AUTH ?? process.env.COMMANDCODE_INCLUDE_LOCAL_AUTH;
+  if (fromEnv === "false" || fromEnv === "0") return false;
+  return true;
+}
+
+function readVisionModelSetting(
+  opts: Record<string, unknown> | undefined,
+  envVars: Record<string, string | undefined> | undefined,
+): string {
+  const fromOpt = opts?.visionModel;
+  if (typeof fromOpt === "string" && fromOpt.trim().length > 0) return fromOpt.trim();
+  const fromEnv =
+    envVars?.COMMANDCODE_VISION_MODEL ?? process.env.COMMANDCODE_VISION_MODEL;
+  return fromEnv && fromEnv.trim().length > 0 ? fromEnv.trim() : "same";
+}
+
+async function prepareGatewayUserMessage(args: {
+  input: readonly PromptInput[];
+  imageCapable: boolean;
+  visionModel: DiscoveredModel | null;
+  baseURL: string;
+  http1: boolean;
+  accounts: readonly AccountCandidate[];
+  accountStore: AccountStateStore;
+  strategy: AccountStrategy;
+  signal?: AbortSignal;
+}): Promise<GatewayMessage> {
+  if (args.imageCapable || !args.visionModel) {
+    return promptInputToGatewayUserMessage(args.input, args.imageCapable);
+  }
+
+  const textHints = args.input
+    .filter((i): i is Extract<PromptInput, { type: "text" }> => i.type === "text" && i.text.trim().length > 0)
+    .map((i) => i.text.trim())
+    .join("\n");
+
+  const resolvedParts: PromptInput[] = [];
+  for (const item of args.input) {
+    if (item.type !== "localImage") {
+      resolvedParts.push(item);
+      continue;
+    }
+    try {
+      const bytes = readFileSync(item.path);
+      if (bytes.length > MAX_VISION_IMAGE_BYTES) {
+        resolvedParts.push({
+          type: "text",
+          text: `\n[image path: ${item.path} — skipped vision analysis, file exceeds 10 MB]`,
+          mentions: [],
+        });
+        continue;
+      }
+      const description = await describeImageWithVisionModel({
+        bytes,
+        mimeType: inferImageMimeType(item.path),
+        sourceLabel: item.path,
+        userHint: textHints || undefined,
+        visionModel: args.visionModel,
+        baseURL: args.baseURL,
+        http1: args.http1,
+        accounts: args.accounts,
+        accountStore: args.accountStore,
+        strategy: args.strategy,
+        signal: args.signal,
+      });
+      resolvedParts.push({ type: "text", text: `\n${description}`, mentions: [] });
+    } catch {
+      resolvedParts.push(item);
+    }
+  }
+  return promptInputToGatewayUserMessage(resolvedParts, false);
+}
+
+export async function runAgentTurn(args: {
+  session: LiveThreadSession;
+  input: PromptInput[];
+  options: BridgeExecutionOptions;
+  store: ThreadSessionStore;
+  toolCallTracker: PendingToolCallTracker;
+  emit: EmitDeltasFn;
+  accountStore?: AccountStateStore;
+  onAccountSwitch?: (info: { fromLabel: string; toLabel: string; reason: string }) => void;
+}): Promise<void> {
+  const { session, options, store, toolCallTracker, emit } = args;
+  session.options = options;
+  session.running = true;
+
+  const abortController = new AbortController();
+  session.activeAbort = abortController;
+
+  const pOpts = options.providerOptions;
+  const baseURL = readProviderOptString(pOpts, "baseURL") ?? DEFAULT_BASE_URL;
+  const http1 = readProviderOptBool(pOpts, "http1", true);
+  const maxTurns = readProviderOptNumber(pOpts, "maxTurns", DEFAULT_MAX_TURNS);
+  const strategy = readAccountStrategy(pOpts, options.envVars);
+  const includeLocalAuth = readIncludeLocalAuth(pOpts, options.envVars);
+  const visionModelSetting = readVisionModelSetting(pOpts, options.envVars);
+  const accountStore = args.accountStore ?? new AccountStateStore();
+  const pool = resolveCommandCodeAccountPool({
+    envVars: options.envVars,
+    includeLocalAuth,
+  });
+
+  const emitTurnEnd = (status: "completed" | "failed" | "interrupted", errorMsg?: string) => {
+    emit(session.threadId, [
+      { kind: "turn.mainRun", state: "idle" },
+      {
+        kind: "turn.boundary",
+        status,
+        claimIfIdle: true,
+        ...(errorMsg ? { error: { message: errorMsg } } : {}),
+      },
+    ]);
+  };
+
+  if (pool.accounts.length === 0) {
+    const msg =
+      "No active Command Code API key found. Add keys in Settings -> Plugins -> Command Code API or run `cmd login`.";
+    emit(session.threadId, [
+      { kind: "turn.open" },
+      {
+        kind: "provider.error",
+        category: "unauthorized",
+        message: msg,
+        settlesTurn: true,
+      },
+    ]);
+    emitTurnEnd("failed", msg);
+    session.running = false;
+    session.activeAbort = null;
+    return;
+  }
+
+  const plans = await ensureAccountPlans({
+    accounts: pool.accounts,
+    accountStore,
+    baseURL,
+    http1,
+  });
+  const modelInfo = await resolveModelInfo(options.model, baseURL, plans);
+  const accessibleModels = await listAccessibleModels({ baseURL, accountPlans: plans });
+  const configuredVisionModel = pickBestVisionModel({
+    models: accessibleModels,
+    configuredVisionModel: visionModelSetting,
+    mainModel: modelInfo,
+  });
+  const readFileVisionModel = configuredVisionModel;
+
+  emit(session.threadId, [
+    { kind: "turn.open" },
+    { kind: "turn.mainRun", state: "running" },
+  ]);
+
+  session.messages.push(
+    await prepareGatewayUserMessage({
+      input: args.input,
+      imageCapable: modelInfo.imageInput,
+      visionModel: configuredVisionModel,
+      baseURL,
+      http1,
+      accounts: pool.accounts,
+      accountStore,
+      strategy,
+      signal: abortController.signal,
+    }),
+  );
+
+  const tools = buildToolDefinitions(session.dynamicTools, session.disallowedTools);
+  const system = buildSystemPrompt(session);
+
+  let stepCount = 0;
+  try {
+    while (stepCount < maxTurns) {
+      if (abortController.signal.aborted) {
+        emitTurnEnd("interrupted");
+        return;
+      }
+      stepCount += 1;
+
+      while (session.queuedSteers.length > 0) {
+        const steered = session.queuedSteers.shift()!;
+        session.messages.push(
+          await prepareGatewayUserMessage({
+            input: steered,
+            imageCapable: modelInfo.imageInput,
+            visionModel: configuredVisionModel,
+            baseURL,
+            http1,
+            accounts: pool.accounts,
+            accountStore,
+            strategy,
+            signal: abortController.signal,
+          }),
+        );
+      }
+
+      const { candidates } = accountStore.selectCandidates(pool.accounts, strategy, Date.now(), {
+        modelMinimumPlan: modelInfo.minimumPlan,
+      });
+      if (candidates.length === 0) {
+        throw new GatewayError("No enabled Command Code accounts available.", "unauthorized", 401, false);
+      }
+
+      let assistantBlocks: GatewayContentBlock[] = [];
+      let pendingCalls: Array<{ callId: string; name: string; input: Record<string, unknown> }> = [];
+      let reasoningItemId: string | null = null;
+      let reasoningText = "";
+      let messageItemId: string | null = null;
+      let messageText = "";
+      let stepUsage: GatewayUsage | undefined;
+
+      const attemptErrors: Array<{ label: string; keyPreview: string; message: string }> = [];
+
+      for (let attemptIdx = 0; attemptIdx < candidates.length; attemptIdx += 1) {
+        const candidate = candidates[attemptIdx]!;
+        assistantBlocks = [];
+        pendingCalls = [];
+        reasoningItemId = null;
+        reasoningText = "";
+        messageItemId = null;
+        messageText = "";
+        stepUsage = undefined;
+        let stepEmitted = false;
+
+        const closeReasoning = () => {
+          if (!reasoningItemId) return;
+          const id = reasoningItemId;
+          reasoningItemId = null;
+          if (reasoningText.length > 0) {
+            assistantBlocks.push({ type: "reasoning", text: reasoningText });
+          }
+          emit(session.threadId, [
+            {
+              kind: "item.textClose",
+              channel: "reasoningText",
+              key: { providerItemId: id, channel: "reasoningText" },
+              text: reasoningText,
+            },
+            {
+              kind: "item.close",
+              key: { providerItemId: id, channel: "reasoningText" },
+              status: "completed",
+              item: { type: "reasoning", content: reasoningText ? [reasoningText] : [], summary: [] },
+            },
+          ]);
+          reasoningText = "";
+        };
+
+        const closeMessage = () => {
+          if (!messageItemId) return;
+          const id = messageItemId;
+          messageItemId = null;
+          if (messageText.length > 0) {
+            assistantBlocks.push({ type: "text", text: messageText });
+          }
+          emit(session.threadId, [
+            {
+              kind: "item.textClose",
+              channel: "agentMessage",
+              key: { providerItemId: id, channel: "agentMessage" },
+              text: messageText,
+            },
+            {
+              kind: "item.close",
+              key: { providerItemId: id, channel: "agentMessage" },
+              status: "completed",
+              item: { type: "agentMessage", text: messageText },
+            },
+          ]);
+          messageText = "";
+        };
+
+        try {
+          for await (const ev of streamGatewayGenerate({
+            apiKey: candidate.apiKey,
+            baseURL,
+            http1,
+            cwd: session.cwd,
+            model: modelInfo.id,
+            system,
+            messages: session.messages,
+            tools,
+            reasoningEffort: options.reasoningLevel,
+            signal: abortController.signal,
+          })) {
+            stepEmitted = true;
+            switch (ev.type) {
+              case "reasoning-start":
+                if (!reasoningItemId) {
+                  reasoningItemId = `rsn_${randomUUID().slice(0, 8)}`;
+                  reasoningText = "";
+                  emit(session.threadId, [
+                    {
+                      kind: "item.open",
+                      key: { providerItemId: reasoningItemId, channel: "reasoningText" },
+                      item: { type: "reasoning", content: [], summary: [] },
+                    },
+                  ]);
+                }
+                break;
+              case "reasoning-delta":
+                if (!reasoningItemId) {
+                  reasoningItemId = `rsn_${randomUUID().slice(0, 8)}`;
+                  emit(session.threadId, [
+                    {
+                      kind: "item.open",
+                      key: { providerItemId: reasoningItemId, channel: "reasoningText" },
+                      item: { type: "reasoning", content: [], summary: [] },
+                    },
+                  ]);
+                }
+                reasoningText += ev.text;
+                emit(session.threadId, [
+                  {
+                    kind: "item.textDelta",
+                    channel: "reasoningText",
+                    key: { providerItemId: reasoningItemId, channel: "reasoningText" },
+                    text: ev.text,
+                  },
+                ]);
+                break;
+              case "reasoning-end":
+                closeReasoning();
+                break;
+              case "text-start":
+                closeReasoning();
+                if (!messageItemId) {
+                  messageItemId = `msg_${randomUUID().slice(0, 8)}`;
+                  messageText = "";
+                  emit(session.threadId, [
+                    {
+                      kind: "item.open",
+                      key: { providerItemId: messageItemId, channel: "agentMessage" },
+                      item: { type: "agentMessage", text: "" },
+                    },
+                  ]);
+                }
+                break;
+              case "text-delta":
+                closeReasoning();
+                if (!messageItemId) {
+                  messageItemId = `msg_${randomUUID().slice(0, 8)}`;
+                  emit(session.threadId, [
+                    {
+                      kind: "item.open",
+                      key: { providerItemId: messageItemId, channel: "agentMessage" },
+                      item: { type: "agentMessage", text: "" },
+                    },
+                  ]);
+                }
+                messageText += ev.text;
+                emit(session.threadId, [
+                  {
+                    kind: "item.textDelta",
+                    channel: "agentMessage",
+                    key: { providerItemId: messageItemId, channel: "agentMessage" },
+                    text: ev.text,
+                  },
+                ]);
+                break;
+              case "text-end":
+                closeMessage();
+                break;
+              case "tool-call":
+                closeReasoning();
+                closeMessage();
+                pendingCalls.push({
+                  callId: ev.callId || `call_${randomUUID().slice(0, 12)}`,
+                  name: ev.name,
+                  input: ev.input,
+                });
+                break;
+              case "usage":
+                stepUsage = ev.usage;
+                break;
+              case "finish":
+                if (!stepUsage && ev.usage) stepUsage = ev.usage;
+                break;
+            }
+          }
+
+          closeReasoning();
+          closeMessage();
+          accountStore.markSuccess(candidate.fingerprint);
+          break;
+        } catch (err) {
+          if (abortController.signal.aborted) {
+            throw err;
+          }
+          if (err instanceof GatewayError && isAccountSwitchableCategory(err.category)) {
+            accountStore.markFailure(candidate.fingerprint, {
+              category: err.category,
+              message: err.message,
+              retryAfterMs: err.retryAfterMs,
+            });
+            attemptErrors.push({
+              label: candidate.label,
+              keyPreview: maskApiKey(candidate.apiKey),
+              message: err.message,
+            });
+            if (!stepEmitted && attemptIdx + 1 < candidates.length) {
+              const nextCandidate = candidates[attemptIdx + 1]!;
+              args.onAccountSwitch?.({
+                fromLabel: candidate.label,
+                toLabel: nextCandidate.label,
+                reason: err.message,
+              });
+              continue;
+            }
+            if (attemptErrors.length > 1) {
+              throw new GatewayError(
+                `All ${attemptErrors.length} Command Code accounts failed: ${attemptErrors
+                  .map((e) => `${e.label} (${e.keyPreview}): ${e.message}`)
+                  .join(" | ")}`,
+                err.category,
+                err.httpStatus,
+                false,
+                err.retryAfterMs,
+              );
+            }
+          }
+          throw err;
+        }
+      }
+
+      for (const call of pendingCalls) {
+        assistantBlocks.push({
+          type: "tool-call",
+          toolCallId: sanitizeToolCallId(call.callId),
+          toolName: call.name,
+          input: call.input,
+        });
+      }
+
+      if (assistantBlocks.length > 0) {
+        session.messages.push({ role: "assistant", content: assistantBlocks });
+      }
+
+      if (stepUsage) {
+        const totals = addUsage(session.totalUsage, stepUsage);
+        const usedContext = stepUsage.inputTokens + stepUsage.cacheReadTokens + stepUsage.outputTokens;
+        emit(session.threadId, [
+          {
+            kind: "usage",
+            last: {
+              inputTokens: stepUsage.inputTokens,
+              cachedInputTokens: stepUsage.cacheReadTokens,
+              cacheReadInputTokens: stepUsage.cacheReadTokens,
+              outputTokens: stepUsage.outputTokens,
+              reasoningOutputTokens: stepUsage.reasoningTokens,
+              totalTokens: usedContext,
+            },
+            total: { ...totals },
+            modelContextWindow: modelInfo.contextWindow,
+          },
+          {
+            kind: "contextWindow",
+            attach: "currentOrLast",
+            estimated: false,
+            used: usedContext,
+            size: modelInfo.contextWindow,
+          },
+        ]);
+      }
+
+      if (pendingCalls.length === 0) {
+        emitTurnEnd("completed");
+        return;
+      }
+
+      const runOneCall = async (call: { callId: string; name: string; input: Record<string, unknown> }) => {
+        const itemId = `tool_${call.callId}`;
+        const initialItem =
+          call.name === "bash"
+            ? ({
+                type: "command" as const,
+                command: String(call.input.command ?? ""),
+                cwd: session.cwd,
+              })
+            : call.name === "read_file"
+              ? ({ type: "fileRead" as const, path: String(call.input.path ?? "") })
+              : call.name === "grep" || call.name === "glob"
+                ? ({
+                    type: "search" as const,
+                    mode: call.name === "glob" ? ("path" as const) : ("content" as const),
+                    query: String(call.input.pattern ?? ""),
+                  })
+                : call.name === "write_file" || call.name === "edit_file"
+                  ? ({
+                      type: "fileChange" as const,
+                      changes: [{ path: String(call.input.path ?? ""), kind: "update" as const }],
+                    })
+                  : ({ type: "tool" as const, tool: call.name, args: call.input });
+
+        emit(session.threadId, [
+          { kind: "item.open", key: { providerItemId: itemId }, item: initialItem },
+        ]);
+
+        const toolCtx: ToolRunContext = {
+          cwd: session.cwd,
+          permissionMode: options.permissionMode,
+          threadId: session.threadId,
+          providerThreadId: session.providerThreadId,
+          disallowedTools: session.disallowedTools,
+          dynamicTools: session.dynamicTools,
+          toolCallTracker,
+          signal: abortController.signal,
+          ...(readFileVisionModel
+            ? {
+                analyzeImage: ({ path: imgPath, bytes, mimeType }) =>
+                  describeImageWithVisionModel({
+                    bytes,
+                    mimeType,
+                    sourceLabel: imgPath,
+                    visionModel: readFileVisionModel,
+                    baseURL,
+                    http1,
+                    accounts: pool.accounts,
+                    accountStore,
+                    strategy,
+                    signal: abortController.signal,
+                  }),
+              }
+            : {}),
+          ...(call.name === "bash"
+            ? {
+                onOutputDelta: (text: string) => {
+                  emit(session.threadId, [
+                    {
+                      kind: "item.outputDelta",
+                      channel: "command",
+                      key: { providerItemId: itemId },
+                      text,
+                    },
+                  ]);
+                },
+              }
+            : {}),
+        };
+
+        const outcome = await executeToolCall(call.name, call.input, toolCtx);
+
+        emit(session.threadId, [
+          {
+            kind: "item.close",
+            key: { providerItemId: itemId },
+            status: abortController.signal.aborted
+              ? "interrupted"
+              : outcome.isError
+                ? "failed"
+                : "completed",
+            item: outcome.uiItem,
+            resultText: outcome.output,
+          },
+        ]);
+
+        return { call, outcome };
+      };
+
+      // Run consecutive read-only tool calls concurrently; serialize state-mutating calls.
+      const outcomes: Array<{ call: { callId: string; name: string; input: Record<string, unknown> }; outcome: Awaited<ReturnType<typeof executeToolCall>> }> = [];
+      let idx = 0;
+      while (idx < pendingCalls.length) {
+        if (abortController.signal.aborted) break;
+        if (isReadOnlyToolName(pendingCalls[idx]!.name)) {
+          const batch: typeof pendingCalls = [];
+          while (idx < pendingCalls.length && isReadOnlyToolName(pendingCalls[idx]!.name)) {
+            batch.push(pendingCalls[idx]!);
+            idx += 1;
+          }
+          const batchResults = await Promise.all(batch.map((c) => runOneCall(c)));
+          outcomes.push(...batchResults);
+        } else {
+          outcomes.push(await runOneCall(pendingCalls[idx]!));
+          idx += 1;
+        }
+      }
+
+      for (const { call, outcome } of outcomes) {
+        session.messages.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: sanitizeToolCallId(call.callId),
+              toolName: call.name,
+              output: {
+                type: outcome.isError ? "error-text" : "text",
+                value: outcome.output || "(no output)",
+              },
+            },
+          ],
+        });
+      }
+
+      if (abortController.signal.aborted) {
+        emitTurnEnd("interrupted");
+        return;
+      }
+    }
+
+    const limitMsg = `Reached maxTurns limit (${maxTurns}). Send another message to continue.`;
+    emit(session.threadId, [
+      { kind: "provider.error", category: "max-turns", message: limitMsg, settlesTurn: true },
+    ]);
+    emitTurnEnd("failed", limitMsg);
+  } catch (err) {
+    if (abortController.signal.aborted) {
+      emitTurnEnd("interrupted");
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const category = err instanceof GatewayError ? err.category : "unknown";
+    const httpStatusCode = err instanceof GatewayError ? err.httpStatus : null;
+    emit(session.threadId, [
+      {
+        kind: "provider.error",
+        category,
+        errorInfo: { category, httpStatusCode, providerCode: null },
+        message: msg,
+        settlesTurn: true,
+      },
+    ]);
+    emitTurnEnd("failed", msg);
+  } finally {
+    session.running = false;
+    session.activeAbort = null;
+    try {
+      store.save({
+        providerThreadId: session.providerThreadId,
+        cwd: session.cwd,
+        model: options.model,
+        reasoningLevel: options.reasoningLevel,
+        messages: session.messages,
+        totalUsage: session.totalUsage,
+      });
+    } catch {
+      // Do not fail turn cleanup on transient disk save errors.
+    }
+  }
+}
