@@ -1,0 +1,52 @@
+{
+  "name": "bb-plugin-commandcode-api",
+  "version": "0.4.2",
+  "description": "Fast in-process Command Code API provider for BB with HTTP/1.1 keep-alive and multi-account failover.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oxonium0215/bb-plugin-commandcode-api.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "command-code",
+    "commandcode-api",
+    "provider",
+    "deepseek"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "Command Code API",
+    "description": "In-process Command Code API provider for BB with HTTP/1.1 keep-alive, multi-account failover, and native tools.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./server.ts",
+    "host": "./host.ts",
+    "app": "./app.tsx"
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "undici": "^7.0.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "better-sqlite3": "^13.2.0",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.23",
+    "sonner": "^1.7.4",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.1"
+  }
+}
