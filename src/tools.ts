@@ -1,0 +1,809 @@
+import { spawn } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import type {
+  createPendingToolCallTracker,
+  DeltaItemShape,
+  DynamicTool,
+  PermissionMode,
+} from "@get-bb/plugin-sdk/provider-bridge";
+import type { GatewayToolDef } from "./gateway.js";
+import { inferImageMimeType, isImageFilePath, MAX_VISION_IMAGE_BYTES } from "./vision.js";
+
+export type PendingToolCallTracker = ReturnType<typeof createPendingToolCallTracker>;
+
+const MAX_READ_BYTES = 48_000;
+const MAX_CMD_OUTPUT_CHARS = 24_000;
+const DEFAULT_READ_LINES = 400;
+const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+const SKIP_DIRS = new Set([".git", "node_modules", "target", ".next", ".venv", "__pycache__"]);
+
+export interface ToolRunContext {
+  cwd: string;
+  permissionMode: PermissionMode;
+  threadId: string;
+  providerThreadId: string;
+  disallowedTools: ReadonlySet<string>;
+  dynamicTools: readonly DynamicTool[];
+  toolCallTracker: PendingToolCallTracker;
+  signal: AbortSignal;
+  onOutputDelta?: (text: string) => void;
+  analyzeImage?: (args: { path: string; bytes: Buffer; mimeType: string }) => Promise<string>;
+}
+
+export interface ToolExecutionOutcome {
+  output: string;
+  isError: boolean;
+  readOnly: boolean;
+  uiItem: DeltaItemShape;
+}
+
+function asString(v: unknown): string | undefined {
+  return typeof v === "string" ? v : undefined;
+}
+
+function asNumber(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+function asBoolean(v: unknown): boolean | undefined {
+  return typeof v === "boolean" ? v : undefined;
+}
+
+function resolveTargetPath(cwd: string, rawPath: string): string {
+  return isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwd, rawPath);
+}
+
+function assertWriteAllowed(ctx: ToolRunContext, absPath: string): string | null {
+  if (ctx.permissionMode === "full") return null;
+  const rel = relative(resolve(ctx.cwd), absPath);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    return `Permission denied: "${absPath}" is outside workspace "${ctx.cwd}" in ${ctx.permissionMode} mode.`;
+  }
+  return null;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const norm = pattern.replaceAll("\\", "/");
+  let re = "^";
+  let i = 0;
+  while (i < norm.length) {
+    const ch = norm[i]!;
+    if (ch === "*") {
+      if (norm[i + 1] === "*") {
+        if (norm[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 3;
+        } else {
+          re += ".*";
+          i += 2;
+        }
+      } else {
+        re += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+      i += 1;
+    } else if (ch === "{") {
+      const close = norm.indexOf("}", i);
+      if (close !== -1) {
+        const alts = norm
+          .slice(i + 1, close)
+          .split(",")
+          .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        re += `(?:${alts.join("|")})`;
+        i = close + 1;
+      } else {
+        re += "\\{";
+        i += 1;
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  re += "$";
+  return new RegExp(re, process.platform === "win32" ? "i" : "");
+}
+
+function collectFiles(root: string, maxFiles = 10_000): string[] {
+  const results: string[] = [];
+  const stack: string[] = [root];
+  while (stack.length > 0 && results.length < maxFiles) {
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (results.length >= maxFiles) break;
+      if (ent.isDirectory()) {
+        if (!SKIP_DIRS.has(ent.name)) {
+          stack.push(resolve(dir, ent.name));
+        }
+      } else if (ent.isFile()) {
+        results.push(resolve(dir, ent.name));
+      }
+    }
+  }
+  return results;
+}
+
+const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
+  {
+    name: "read_file",
+    description:
+      "Read a text file with 1-based line numbers (use start_line/end_line for large files) or inspect an image file via vision analysis.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "File path (relative to cwd or absolute)." },
+        start_line: { type: "integer", description: "1-based start line (default 1)." },
+        end_line: { type: "integer", description: "1-based end line inclusive." },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "write_file",
+    description: "Create a new file or overwrite an existing file with content.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Target file path." },
+        content: { type: "string", description: "Full file contents to write." },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "edit_file",
+    description:
+      "Apply one or more exact string replacements atomically to a file. Pass either old_text/new_text or edits array.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Target file path." },
+        old_text: { type: "string", description: "Exact text to replace (single edit)." },
+        new_text: { type: "string", description: "Replacement text (single edit)." },
+        replace_all: { type: "boolean", description: "Replace all occurrences instead of requiring unique match." },
+        edits: {
+          type: "array",
+          description: "Multiple sequential replacements in the same file.",
+          items: {
+            type: "object",
+            properties: {
+              old_text: { type: "string" },
+              new_text: { type: "string" },
+              replace_all: { type: "boolean" },
+            },
+            required: ["old_text", "new_text"],
+          },
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "grep",
+    description: "Search file contents using ripgrep (fast literal or regex search).",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Text or regex pattern to search." },
+        path: { type: "string", description: "File or directory to search (default cwd)." },
+        glob: { type: "string", description: "Optional glob filter (e.g. '*.ts')." },
+        regex: { type: "boolean", description: "Treat pattern as regex (default false = literal)." },
+        case_sensitive: { type: "boolean", description: "Case-sensitive search (default true)." },
+        files_only: { type: "boolean", description: "Return matching file paths only." },
+        max_results: { type: "integer", description: "Maximum matches to return (default 60)." },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "glob",
+    description: "List files matching a glob pattern (or directory contents).",
+    parameters: {
+      type: "object",
+      properties: {
+        pattern: { type: "string", description: "Glob pattern like '**/*.ts' or '*'." },
+        path: { type: "string", description: "Root directory (default cwd)." },
+        max_results: { type: "integer", description: "Maximum paths to return (default 150)." },
+      },
+      required: ["pattern"],
+    },
+  },
+  {
+    name: "bash",
+    description:
+      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available.",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "Shell command to run." },
+        cwd: { type: "string", description: "Working directory (default workspace cwd)." },
+        timeout_ms: { type: "integer", description: "Timeout in ms (default 120000)." },
+      },
+      required: ["command"],
+    },
+  },
+];
+
+export function buildToolDefinitions(
+  dynamicTools: readonly DynamicTool[],
+  disallowedTools: ReadonlySet<string>,
+): GatewayToolDef[] {
+  const builtins = BUILTIN_TOOLS.filter((t) => !disallowedTools.has(t.name));
+  const builtinNames = new Set(builtins.map((t) => t.name));
+  const extra: GatewayToolDef[] = dynamicTools
+    .filter((t) => !builtinNames.has(t.name) && !disallowedTools.has(t.name))
+    .map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters:
+        typeof t.inputSchema === "object" && t.inputSchema !== null && !Array.isArray(t.inputSchema)
+          ? (t.inputSchema as Record<string, unknown>)
+          : { type: "object", properties: {} },
+    }));
+  return [...builtins, ...extra];
+}
+
+export function isReadOnlyToolName(name: string): boolean {
+  return name === "read_file" || name === "grep" || name === "glob";
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const head = Math.floor(maxChars * 0.65);
+  const tail = Math.floor(maxChars * 0.25);
+  const omitted = text.length - head - tail;
+  return `${text.slice(0, head)}\n\n... [${omitted} chars truncated] ...\n\n${text.slice(text.length - tail)}`;
+}
+
+async function execReadFile(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
+  const rawPath = asString(args.path);
+  if (!rawPath) {
+    return {
+      output: "Missing required parameter: path",
+      isError: true,
+      readOnly: true,
+      uiItem: { type: "fileRead", path: "" },
+    };
+  }
+  const absPath = resolveTargetPath(ctx.cwd, rawPath);
+  const uiItem: DeltaItemShape = { type: "fileRead", path: absPath };
+  try {
+    if (isImageFilePath(absPath)) {
+      const st = statSync(absPath);
+      if (st.size > MAX_VISION_IMAGE_BYTES) {
+        return {
+          output: `Image file ${absPath} is ${st.size} bytes (exceeds ${MAX_VISION_IMAGE_BYTES} byte limit).`,
+          isError: true,
+          readOnly: true,
+          uiItem,
+        };
+      }
+      const bytes = readFileSync(absPath);
+      if (ctx.analyzeImage) {
+        const analysis = await ctx.analyzeImage({
+          path: absPath,
+          bytes,
+          mimeType: inferImageMimeType(absPath),
+        });
+        return {
+          output: truncateText(analysis, MAX_READ_BYTES),
+          isError: false,
+          readOnly: true,
+          uiItem,
+        };
+      }
+      return {
+        output: `Image file at ${absPath} (${bytes.length} bytes). Image recognition is currently disabled or unavailable.`,
+        isError: false,
+        readOnly: true,
+        uiItem,
+      };
+    }
+
+    const content = readFileSync(absPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    const start = Math.max(1, Math.floor(asNumber(args.start_line) ?? 1));
+    const end = Math.min(lines.length, Math.floor(asNumber(args.end_line) ?? start + DEFAULT_READ_LINES - 1));
+    if (start > lines.length) {
+      return {
+        output: `File has ${lines.length} lines; start_line ${start} is past EOF.`,
+        isError: false,
+        readOnly: true,
+        uiItem,
+      };
+    }
+    const slice = lines.slice(start - 1, end);
+    let body = `Showing lines ${start}-${end} of ${lines.length} (${absPath}):\n`;
+    for (let i = 0; i < slice.length; i += 1) {
+      body += `${start + i}: ${slice[i]}\n`;
+    }
+    return {
+      output: truncateText(body.trimEnd(), MAX_READ_BYTES),
+      isError: false,
+      readOnly: true,
+      uiItem,
+    };
+  } catch (err) {
+    return {
+      output: `Failed to read ${absPath}: ${err instanceof Error ? err.message : String(err)}`,
+      isError: true,
+      readOnly: true,
+      uiItem,
+    };
+  }
+}
+
+async function execWriteFile(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
+  const rawPath = asString(args.path);
+  const content = asString(args.content);
+  if (!rawPath || content === undefined) {
+    return {
+      output: "Missing required parameters: path and content",
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [] },
+    };
+  }
+  const absPath = resolveTargetPath(ctx.cwd, rawPath);
+  const permErr = assertWriteAllowed(ctx, absPath);
+  if (permErr) {
+    return {
+      output: permErr,
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+    };
+  }
+  let oldText: string | undefined;
+  let kind: "add" | "update" = "add";
+  try {
+    oldText = readFileSync(absPath, "utf8");
+    kind = "update";
+  } catch {
+    kind = "add";
+  }
+  try {
+    mkdirSync(dirname(absPath), { recursive: true });
+    writeFileSync(absPath, content, "utf8");
+    return {
+      output: `Wrote ${Buffer.byteLength(content, "utf8")} bytes to ${absPath}`,
+      isError: false,
+      readOnly: false,
+      uiItem: {
+        type: "fileChange",
+        changes: [
+          {
+            path: absPath,
+            kind,
+            ...(oldText !== undefined && oldText.length <= 16_000 ? { oldText } : {}),
+            ...(content.length <= 16_000 ? { newText: content } : {}),
+          },
+        ],
+      },
+    };
+  } catch (err) {
+    return {
+      output: `Failed to write ${absPath}: ${err instanceof Error ? err.message : String(err)}`,
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [{ path: absPath, kind }] },
+    };
+  }
+}
+
+async function execEditFile(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
+  const rawPath = asString(args.path);
+  if (!rawPath) {
+    return {
+      output: "Missing required parameter: path",
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [] },
+    };
+  }
+  const absPath = resolveTargetPath(ctx.cwd, rawPath);
+  const permErr = assertWriteAllowed(ctx, absPath);
+  if (permErr) {
+    return {
+      output: permErr,
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+    };
+  }
+
+  const hunks: Array<{ oldText: string; newText: string; replaceAll: boolean }> = [];
+  if (Array.isArray(args.edits)) {
+    for (const item of args.edits) {
+      if (typeof item === "object" && item !== null) {
+        const rec = item as Record<string, unknown>;
+        const oldText = asString(rec.old_text);
+        const newText = asString(rec.new_text);
+        if (oldText !== undefined && newText !== undefined) {
+          hunks.push({ oldText, newText, replaceAll: asBoolean(rec.replace_all) === true });
+        }
+      }
+    }
+  } else {
+    const oldText = asString(args.old_text);
+    const newText = asString(args.new_text);
+    if (oldText !== undefined && newText !== undefined) {
+      hunks.push({ oldText, newText, replaceAll: asBoolean(args.replace_all) === true });
+    }
+  }
+
+  if (hunks.length === 0) {
+    return {
+      output: "Provide old_text/new_text or a non-empty edits array.",
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+    };
+  }
+
+  let original: string;
+  try {
+    original = readFileSync(absPath, "utf8");
+  } catch (err) {
+    return {
+      output: `Failed to read ${absPath}: ${err instanceof Error ? err.message : String(err)}`,
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+    };
+  }
+
+  let current = original;
+  let totalReplacements = 0;
+  for (let i = 0; i < hunks.length; i += 1) {
+    const { oldText, newText, replaceAll } = hunks[i]!;
+    if (oldText.length === 0) {
+      return {
+        output: `Edit #${i + 1} failed: old_text must not be empty.`,
+        isError: true,
+        readOnly: false,
+        uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+      };
+    }
+    const firstIdx = current.indexOf(oldText);
+    if (firstIdx === -1) {
+      return {
+        output: `Edit #${i + 1} failed: target block not found in ${absPath}.`,
+        isError: true,
+        readOnly: false,
+        uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+      };
+    }
+    if (replaceAll) {
+      const parts = current.split(oldText);
+      totalReplacements += parts.length - 1;
+      current = parts.join(newText);
+    } else {
+      const secondIdx = current.indexOf(oldText, firstIdx + oldText.length);
+      if (secondIdx !== -1) {
+        return {
+          output: `Edit #${i + 1} failed: target block matched multiple locations; include more surrounding context or pass replace_all: true.`,
+          isError: true,
+          readOnly: false,
+          uiItem: { type: "fileChange", changes: [{ path: absPath, kind: "update" }] },
+        };
+      }
+      current = current.slice(0, firstIdx) + newText + current.slice(firstIdx + oldText.length);
+      totalReplacements += 1;
+    }
+  }
+
+  writeFileSync(absPath, current, "utf8");
+  return {
+    output: `Applied ${totalReplacements} replacement(s) in ${absPath}.`,
+    isError: false,
+    readOnly: false,
+    uiItem: {
+      type: "fileChange",
+      changes: [
+        {
+          path: absPath,
+          kind: "update",
+          ...(original.length <= 16_000 ? { oldText: original } : {}),
+          ...(current.length <= 16_000 ? { newText: current } : {}),
+        },
+      ],
+    },
+  };
+}
+
+function runSubprocess(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+  onOutputDelta?: (text: string) => void,
+): Promise<{ code: number | null; output: string; timedOut: boolean; aborted: boolean }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(command, [...args], {
+      cwd,
+      env: process.env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+
+    const killTree = () => {
+      if (!child.pid) return;
+      if (process.platform === "win32") {
+        spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } else {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore kill failure on exited child.
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onAbort = () => {
+      aborted = true;
+      killTree();
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      if (stdout.length < 256_000) stdout += text;
+      onOutputDelta?.(text);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      if (stderr.length < 256_000) stderr += text;
+      onOutputDelta?.(text);
+    });
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      const combined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
+      resolvePromise({ code, output: combined, timedOut, aborted });
+    };
+
+    child.on("error", (err) => finish(1));
+    child.on("close", (code) => finish(code));
+  });
+}
+
+async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
+  const pattern = asString(args.pattern);
+  if (!pattern) {
+    return {
+      output: "Missing required parameter: pattern",
+      isError: true,
+      readOnly: true,
+      uiItem: { type: "search", mode: "content", query: "" },
+    };
+  }
+  const target = resolveTargetPath(ctx.cwd, asString(args.path) ?? ".");
+  const globFilter = asString(args.glob);
+  const regex = asBoolean(args.regex) === true;
+  const caseSensitive = asBoolean(args.case_sensitive) !== false;
+  const filesOnly = asBoolean(args.files_only) === true;
+  const maxResults = Math.max(1, Math.min(200, Math.floor(asNumber(args.max_results) ?? 60)));
+
+  const rgArgs = ["--no-heading", "--color=never"];
+  if (filesOnly) rgArgs.push("--files-with-matches");
+  else rgArgs.push("--line-number");
+  if (!regex) rgArgs.push("--fixed-strings");
+  if (!caseSensitive) rgArgs.push("--ignore-case");
+  if (globFilter) rgArgs.push("--glob", globFilter);
+  rgArgs.push("-m", String(maxResults), pattern, target);
+
+  const uiItem: DeltaItemShape = {
+    type: "search",
+    mode: filesOnly ? "path" : "content",
+    query: pattern,
+    path: target,
+  };
+
+  try {
+    const res = await runSubprocess("rg", rgArgs, ctx.cwd, 20_000, ctx.signal);
+    if (res.code === 0 || res.code === 1) {
+      const lines = res.output ? res.output.split(/\r?\n/).slice(0, maxResults) : [];
+      return {
+        output: lines.length > 0 ? truncateText(lines.join("\n"), MAX_READ_BYTES) : "(no matches)",
+        isError: false,
+        readOnly: true,
+        uiItem,
+      };
+    }
+  } catch {
+    // Fall through to pure Node grep when rg is unavailable.
+  }
+
+  const matcher = regex
+    ? new RegExp(pattern, caseSensitive ? "" : "i")
+    : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "" : "i");
+  const globRe = globFilter ? globToRegExp(globFilter) : null;
+  const files = statSync(target).isFile() ? [target] : collectFiles(target);
+  const out: string[] = [];
+
+  for (const file of files) {
+    if (out.length >= maxResults) break;
+    const rel = relative(ctx.cwd, file).replaceAll("\\", "/");
+    if (globRe && !globRe.test(rel) && !globRe.test(file.split(/[\\/]/).pop() ?? "")) continue;
+    let txt: string;
+    try {
+      txt = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    const fileLines = txt.split(/\r?\n/);
+    for (let i = 0; i < fileLines.length; i += 1) {
+      if (matcher.test(fileLines[i]!)) {
+        out.push(filesOnly ? rel : `${rel}:${i + 1}:${fileLines[i]}`);
+        if (filesOnly || out.length >= maxResults) break;
+      }
+    }
+  }
+
+  return {
+    output: out.length > 0 ? truncateText(out.join("\n"), MAX_READ_BYTES) : "(no matches)",
+    isError: false,
+    readOnly: true,
+    uiItem,
+  };
+}
+
+async function execGlob(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
+  const pattern = asString(args.pattern) ?? "*";
+  const root = resolveTargetPath(ctx.cwd, asString(args.path) ?? ".");
+  const maxResults = Math.max(1, Math.min(500, Math.floor(asNumber(args.max_results) ?? 150)));
+  const re = globToRegExp(pattern);
+  const files = collectFiles(root);
+  const matched: string[] = [];
+  for (const f of files) {
+    const rel = relative(root, f).replaceAll("\\", "/");
+    if (re.test(rel)) {
+      matched.push(rel);
+      if (matched.length >= maxResults) break;
+    }
+  }
+  return {
+    output: matched.length > 0 ? matched.join("\n") : "(no files matched)",
+    isError: false,
+    readOnly: true,
+    uiItem: { type: "search", mode: "path", query: pattern, path: root },
+  };
+}
+
+async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
+  const command = asString(args.command);
+  if (!command) {
+    return {
+      output: "Missing required parameter: command",
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "command", command: "", cwd: ctx.cwd },
+    };
+  }
+  const runCwd = resolveTargetPath(ctx.cwd, asString(args.cwd) ?? ".");
+  const permErr = assertWriteAllowed(ctx, runCwd);
+  if (permErr) {
+    return {
+      output: permErr,
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "command", command, cwd: runCwd, exitCode: 1 },
+    };
+  }
+  const timeoutMs = Math.max(1000, Math.min(600_000, Math.floor(asNumber(args.timeout_ms) ?? DEFAULT_BASH_TIMEOUT_MS)));
+  const shellExe = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
+  const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
+
+  const t0 = Date.now();
+  const res = await runSubprocess(shellExe, shellArgs, runCwd, timeoutMs, ctx.signal, ctx.onOutputDelta);
+  const durationMs = Date.now() - t0;
+  const exitCode = res.code ?? (res.timedOut || res.aborted ? 1 : 0);
+  const body = res.timedOut
+    ? `[Timed out after ${timeoutMs}ms]\n${res.output}`
+    : res.aborted
+      ? `[Aborted]\n${res.output}`
+      : res.output || `(exited with code ${exitCode})`;
+  const truncated = truncateText(body, MAX_CMD_OUTPUT_CHARS);
+
+  return {
+    output: `Exit code: ${exitCode}\n${truncated}`,
+    isError: exitCode !== 0,
+    readOnly: false,
+    uiItem: {
+      type: "command",
+      command,
+      cwd: runCwd,
+      exitCode,
+      durationMs,
+      aggregatedOutput: truncated,
+    },
+  };
+}
+
+export async function executeToolCall(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolRunContext,
+): Promise<ToolExecutionOutcome> {
+  if (ctx.disallowedTools.has(name)) {
+    return {
+      output: `Tool "${name}" is disallowed in this thread.`,
+      isError: true,
+      readOnly: true,
+      uiItem: { type: "tool", tool: name, args, error: "disallowed" },
+    };
+  }
+
+  switch (name) {
+    case "read_file":
+      return execReadFile(args, ctx);
+    case "write_file":
+      return execWriteFile(args, ctx);
+    case "edit_file":
+      return execEditFile(args, ctx);
+    case "grep":
+      return execGrep(args, ctx);
+    case "glob":
+      return execGlob(args, ctx);
+    case "bash":
+      return execBash(args, ctx);
+    default: {
+      const dynamic = ctx.dynamicTools.find((d) => d.name === name);
+      if (!dynamic) {
+        return {
+          output: `Unknown tool "${name}".`,
+          isError: true,
+          readOnly: true,
+          uiItem: { type: "tool", tool: name, args, error: "unknown tool" },
+        };
+      }
+      const t0 = Date.now();
+      const res = await ctx.toolCallTracker.forwardToolCall({
+        toolName: name,
+        arguments: args,
+        providerThreadId: ctx.providerThreadId,
+        threadId: ctx.threadId,
+        scope: ctx,
+      });
+      return {
+        output: res.content,
+        isError: res.isError === true,
+        readOnly: false,
+        uiItem: {
+          type: "tool",
+          tool: name,
+          args,
+          durationMs: Date.now() - t0,
+          ...(res.isError ? { error: res.content } : { result: res.content }),
+        },
+      };
+    }
+  }
+}
