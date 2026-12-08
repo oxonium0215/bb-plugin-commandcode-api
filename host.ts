@@ -41,6 +41,7 @@ import {
 import { runAgentTurn, type LiveThreadSession } from "./src/agent.js";
 import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
+import { buildThreadIdentityDeltas } from "./src/identity.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
 import { listAccessibleModels, toAvailableModels } from "./src/models.js";
 import { detectAccountPlan, formatUsageResult, isPlanCacheFresh } from "./src/plan.js";
@@ -314,6 +315,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         totalUsage: session.totalUsage,
       });
       io.sendResult(request.id, { providerThreadId, sessionRestorable: true });
+      emitDeltas(p.threadId, buildThreadIdentityDeltas(providerThreadId));
       return;
     }
 
@@ -385,6 +387,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         totalUsage: clonedUsage,
       });
       io.sendResult(request.id, { providerThreadId, sessionRestorable: true });
+      emitDeltas(p.threadId, buildThreadIdentityDeltas(providerThreadId));
       return;
     }
 

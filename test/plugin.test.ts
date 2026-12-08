@@ -27,6 +27,7 @@ import {
   getPlanRank,
 } from "../src/plan.js";
 import { ThreadSessionStore } from "../src/session-store.js";
+import { buildThreadIdentityDeltas } from "../src/identity.js";
 import { executeToolCall } from "../src/tools.js";
 import { providerUsageV1RpcContract, type AccountsStatePayload } from "../src/shared-contract.js";
 
@@ -153,6 +154,13 @@ describe("bb-plugin-commandcode-api", () => {
     const outsideRes = await executeToolCall("write_file", { path: "../escape.txt", content: "nope" }, ctx);
     expect(outsideRes.isError).toBe(true);
     expect(outsideRes.output).toContain("Permission denied");
+  });
+
+  it("announces thread.identity so BB can dispatch later sends to the provider session", () => {
+    expect(buildThreadIdentityDeltas("ccapi_abc123")).toEqual([
+      { kind: "thread.started" },
+      { kind: "thread.identity", providerThreadId: "ccapi_abc123" },
+    ]);
   });
 
   it("persists and restores thread history via ThreadSessionStore", () => {
