@@ -42,10 +42,11 @@ import { runAgentTurn, type LiveThreadSession } from "./src/agent.js";
 import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
 import { buildThreadIdentityDeltas } from "./src/identity.js";
+import { describeError, logWarn } from "./src/log.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
 import { listAccessibleModels, toAvailableModels } from "./src/models.js";
 import { detectAccountPlan, formatUsageResult, isPlanCacheFresh } from "./src/plan.js";
-import { ThreadSessionStore } from "./src/session-store.js";
+import { isStoredThreadRestorable, ThreadSessionStore } from "./src/session-store.js";
 import { hostRpcContract } from "./src/shared-contract.js";
 
 const requestEnvelopeSchema = z.object({
@@ -73,15 +74,30 @@ let bridgeDataDir: string = process.cwd();
 let sessionStore: ThreadSessionStore | null = null;
 let accountStateStore: AccountStateStore | null = null;
 const liveSessions = new Map<string, LiveThreadSession>();
+/** In-flight turns, so shutdown can wait for their final save. */
+const runningTurns = new Set<Promise<void>>();
 
 function getStore(): ThreadSessionStore {
   sessionStore ??= new ThreadSessionStore(bridgeDataDir);
   return sessionStore;
 }
 
+/**
+ * One shared runtime store for the bridge and the host RPC handlers. Separate
+ * instances each hold their own cached snapshot, so their read-modify-write
+ * cycles clobber each other (a cooldown written by the agent would vanish when
+ * a handler saved its older view).
+ */
 function getAccountStore(): AccountStateStore {
   accountStateStore ??= new AccountStateStore(resolveSharedStateFile(bridgeDataDir));
   return accountStateStore;
+}
+
+function storeForDataDir(dataDir: string): AccountStateStore {
+  if (resolveSharedStateFile(dataDir) === resolveSharedStateFile(bridgeDataDir)) {
+    return getAccountStore();
+  }
+  return new AccountStateStore(resolveSharedStateFile(dataDir));
 }
 
 function defaultTotalUsage() {
@@ -304,6 +320,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         activeAbort: null,
         running: false,
         queuedSteers: [],
+        discarded: false,
       };
       liveSessions.set(p.threadId, session);
       getStore().save({
@@ -314,7 +331,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         messages: [],
         totalUsage: session.totalUsage,
       });
-      io.sendResult(request.id, { providerThreadId, sessionRestorable: true });
+      io.sendResult(request.id, { providerThreadId, sessionRestorable: false });
       emitDeltas(p.threadId, buildThreadIdentityDeltas(providerThreadId));
       return;
     }
@@ -324,23 +341,34 @@ async function handleRequest(request: { id: string | number; method: string; par
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
       const p = parsed.data;
       const stored = getStore().load(p.providerThreadId);
+      if (!isStoredThreadRestorable(stored)) {
+        const msg = `Thread ${p.providerThreadId} has no stored session.`;
+        io.sendError(
+          request.id,
+          BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
+          msg,
+          { recovery: { kind: "sessionArchived", message: msg, retryable: false } } satisfies BridgeErrorData,
+        );
+        return;
+      }
       const session: LiveThreadSession = {
         threadId: p.threadId,
         providerThreadId: p.providerThreadId,
-        cwd: p.cwd || stored?.cwd || process.cwd(),
+        cwd: p.cwd || stored.cwd || process.cwd(),
         options: p.options,
         dynamicTools: [...(p.dynamicTools ?? [])],
         disallowedTools: new Set(p.disallowedTools ?? []),
-        messages: stored ? [...stored.messages] : [],
-        totalUsage: stored?.totalUsage ?? defaultTotalUsage(),
+        messages: [...stored.messages],
+        totalUsage: stored.totalUsage ?? defaultTotalUsage(),
         activeAbort: null,
         running: false,
         queuedSteers: [],
+        discarded: false,
       };
       liveSessions.set(p.threadId, session);
       io.sendResult(request.id, {
         providerThreadId: p.providerThreadId,
-        sessionRestorable: stored !== null,
+        sessionRestorable: true,
       });
       return;
     }
@@ -361,9 +389,19 @@ async function handleRequest(request: { id: string | number; method: string; par
         (s) => s.providerThreadId === p.sourceProviderThreadId,
       );
       const sourceStored = sourceLive ?? getStore().load(p.sourceProviderThreadId);
+      if (!sourceStored || sourceStored.messages.length === 0) {
+        const msg = `Cannot fork: thread ${p.sourceProviderThreadId} has no stored session.`;
+        io.sendError(
+          request.id,
+          BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
+          msg,
+          { recovery: { kind: "sessionArchived", message: msg, retryable: false } } satisfies BridgeErrorData,
+        );
+        return;
+      }
       const providerThreadId = `ccapi_${randomUUID().replace(/-/g, "")}`;
-      const clonedMessages = sourceStored ? structuredClone(sourceStored.messages) : [];
-      const clonedUsage = sourceStored ? { ...sourceStored.totalUsage } : defaultTotalUsage();
+      const clonedMessages = structuredClone(sourceStored.messages);
+      const clonedUsage = { ...sourceStored.totalUsage };
       const session: LiveThreadSession = {
         threadId: p.threadId,
         providerThreadId,
@@ -376,6 +414,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         activeAbort: null,
         running: false,
         queuedSteers: [],
+        discarded: false,
       };
       liveSessions.set(p.threadId, session);
       getStore().save({
@@ -410,18 +449,26 @@ async function handleRequest(request: { id: string | number; method: string; par
           activeAbort: null,
           running: false,
           queuedSteers: [],
+          discarded: false,
         };
         liveSessions.set(p.threadId, session);
       }
       if (session.running) {
-        io.sendError(request.id, -32000, "A turn is already active on this thread.");
+        const msg = "A turn is already active on this thread.";
+        io.sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, msg, {
+          recovery: { kind: "staleTurn", message: msg, retryable: false },
+        } satisfies BridgeErrorData);
         return;
       }
 
+      // Claim the session before anything async runs: two concurrent
+      // `turn/start`s would otherwise both pass the guard and interleave their
+      // messages on the same history.
+      session.running = true;
       emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
       io.sendResult(request.id, { threadId: p.threadId });
 
-      void runAgentTurn({
+      const turn = runAgentTurn({
         session,
         input: p.input,
         options: p.options,
@@ -429,7 +476,10 @@ async function handleRequest(request: { id: string | number; method: string; par
         toolCallTracker,
         emit: emitDeltas,
         accountStore: getAccountStore(),
-      });
+      })
+        .catch((error) => logWarn(`turn failed on ${p.threadId}: ${describeError(error)}`))
+        .finally(() => runningTurns.delete(turn));
+      runningTurns.add(turn);
       return;
     }
 
@@ -460,6 +510,8 @@ async function handleRequest(request: { id: string | number; method: string; par
         session.activeAbort?.abort();
         toolCallTracker.resolvePendingToolCalls(session, "Turn stopped");
         if (parsed.data.intent === "release") {
+          // Releasing drops the live session, but the history stays on disk and
+          // an unwinding turn must still be allowed to flush it.
           liveSessions.delete(parsed.data.threadId);
         }
       }
@@ -471,8 +523,12 @@ async function handleRequest(request: { id: string | number; method: string; par
       const parsed = threadDiscardParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
       const session = liveSessions.get(parsed.data.threadId);
-      session?.activeAbort?.abort();
+      if (session) {
+        session.discarded = true;
+        session.activeAbort?.abort();
+      }
       liveSessions.delete(parsed.data.threadId);
+      getStore().remove(parsed.data.providerThreadId);
       io.sendResult(request.id, { ok: true });
       return;
     }
@@ -513,8 +569,20 @@ function shutdownAll() {
   for (const session of liveSessions.values()) {
     session.activeAbort?.abort();
   }
-  liveSessions.clear();
-  process.exit(0);
+
+  // An interrupted turn still has to reach its `finally` and flush the
+  // conversation to disk, so wait for it (with a hard bound) before exiting.
+  const exit = () => {
+    liveSessions.clear();
+    process.exit(0);
+  };
+  const pending = [...runningTurns.values()];
+  if (pending.length === 0) {
+    exit();
+    return;
+  }
+  const deadline = new Promise<void>((resolve) => setTimeout(resolve, 3_000));
+  void Promise.race([Promise.allSettled(pending), deadline]).then(exit);
 }
 
 export const experimental_providerBridge = experimental_defineProviderBridge({
@@ -546,7 +614,7 @@ export default experimental_defineHostEntry({
   contract: hostRpcContract,
   handlers: {
     get_host_status: async (input, context) => {
-      const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
+      const store = storeForDataDir(context.experimental_paths.dataDir);
       const localAuth = readLocalAuthMetadata();
       if (!input.skipNetwork && input.includeLocalAuth !== false && localAuth.present && localAuth.fingerprint) {
         const cached = store.getPlanInfo(localAuth.fingerprint);
@@ -573,7 +641,7 @@ export default experimental_defineHostEntry({
       };
     },
     reset_cooldowns: async (input, context) => {
-      const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
+      const store = storeForDataDir(context.experimental_paths.dataDir);
       store.resetCooldowns(input.fingerprint);
       return { ok: true };
     },
@@ -598,7 +666,7 @@ export default experimental_defineHostEntry({
           unauthorized: false,
         })),
       ]);
-      const store = new AccountStateStore(resolveSharedStateFile(context.experimental_paths.dataDir));
+      const store = storeForDataDir(context.experimental_paths.dataDir);
       if (planOutcome.plan) {
         store.setPlanInfo(planOutcome.plan);
       }

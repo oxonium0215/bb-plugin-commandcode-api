@@ -31,6 +31,8 @@ import {
   resolveModelInfo,
   type DiscoveredModel,
 } from "./models.js";
+import { compactHistory } from "./history.js";
+import { describeError, logWarn } from "./log.js";
 import type { StoredThreadState, ThreadSessionStore } from "./session-store.js";
 import {
   buildToolDefinitions,
@@ -65,6 +67,8 @@ export interface LiveThreadSession {
   activeAbort: AbortController | null;
   running: boolean;
   queuedSteers: PromptInput[][];
+  /** Set by `thread/discard`; a turn still unwinding must not resurrect the history. */
+  discarded: boolean;
 }
 
 export type EmitDeltasFn = (threadId: string, deltas: ThreadDelta[]) => void;
@@ -257,6 +261,26 @@ export async function runAgentTurn(args: {
   const abortController = new AbortController();
   session.activeAbort = abortController;
 
+  /**
+   * Save after every appended exchange instead of once at turn end: a crash or
+   * a forced restart must not cost the turn that was already on the wire.
+   */
+  const persist = () => {
+    if (session.discarded) return;
+    try {
+      store.save({
+        providerThreadId: session.providerThreadId,
+        cwd: session.cwd,
+        model: options.model,
+        reasoningLevel: options.reasoningLevel,
+        messages: session.messages,
+        totalUsage: session.totalUsage,
+      });
+    } catch (error) {
+      logWarn(`failed to persist thread ${session.providerThreadId}: ${describeError(error)}`);
+    }
+  };
+
   const pOpts = options.providerOptions;
   const baseURL = readProviderOptString(pOpts, "baseURL") ?? DEFAULT_BASE_URL;
   const http1 = readProviderOptBool(pOpts, "http1", true);
@@ -300,45 +324,46 @@ export async function runAgentTurn(args: {
     return;
   }
 
-  const plans = await ensureAccountPlans({
-    accounts: pool.accounts,
-    accountStore,
-    baseURL,
-    http1,
-  });
-  const modelInfo = await resolveModelInfo(options.model, baseURL, plans);
-  const accessibleModels = await listAccessibleModels({ baseURL, accountPlans: plans });
-  const configuredVisionModel = pickBestVisionModel({
-    models: accessibleModels,
-    configuredVisionModel: visionModelSetting,
-    mainModel: modelInfo,
-  });
-  const readFileVisionModel = configuredVisionModel;
-
-  emit(session.threadId, [
-    { kind: "turn.open" },
-    { kind: "turn.mainRun", state: "running" },
-  ]);
-
-  session.messages.push(
-    await prepareGatewayUserMessage({
-      input: args.input,
-      imageCapable: modelInfo.imageInput,
-      visionModel: configuredVisionModel,
-      baseURL,
-      http1,
+  try {
+    const plans = await ensureAccountPlans({
       accounts: pool.accounts,
       accountStore,
-      strategy,
-      signal: abortController.signal,
-    }),
-  );
+      baseURL,
+      http1,
+    });
+    const modelInfo = await resolveModelInfo(options.model, baseURL, plans);
+    const accessibleModels = await listAccessibleModels({ baseURL, accountPlans: plans });
+    const configuredVisionModel = pickBestVisionModel({
+      models: accessibleModels,
+      configuredVisionModel: visionModelSetting,
+      mainModel: modelInfo,
+    });
+    const readFileVisionModel = configuredVisionModel;
 
-  const tools = buildToolDefinitions(session.dynamicTools, session.disallowedTools);
-  const system = buildSystemPrompt(session);
+    emit(session.threadId, [
+      { kind: "turn.open" },
+      { kind: "turn.mainRun", state: "running" },
+    ]);
 
-  let stepCount = 0;
-  try {
+    session.messages.push(
+      await prepareGatewayUserMessage({
+        input: args.input,
+        imageCapable: modelInfo.imageInput,
+        visionModel: configuredVisionModel,
+        baseURL,
+        http1,
+        accounts: pool.accounts,
+        accountStore,
+        strategy,
+        signal: abortController.signal,
+      }),
+    );
+    persist();
+
+    const tools = buildToolDefinitions(session.dynamicTools, session.disallowedTools);
+    const system = buildSystemPrompt(session);
+
+    let stepCount = 0;
     while (stepCount < maxTurns) {
       if (abortController.signal.aborted) {
         emitTurnEnd("interrupted");
@@ -361,14 +386,32 @@ export async function runAgentTurn(args: {
             signal: abortController.signal,
           }),
         );
+        persist();
       }
 
-      const { candidates } = accountStore.selectCandidates(pool.accounts, strategy, Date.now(), {
+      // The gateway stream is stateless, so the whole retained history rides
+      // every step; bound it before sending rather than after it is too late.
+      const compacted = compactHistory(session.messages);
+      if (compacted !== session.messages) {
+        session.messages = compacted;
+        persist();
+      }
+
+      const selection = accountStore.selectCandidates(pool.accounts, strategy, Date.now(), {
         modelMinimumPlan: modelInfo.minimumPlan,
       });
-      if (candidates.length === 0) {
+      if (selection.candidates.length === 0) {
+        if (selection.allCoolingDown) {
+          throw new GatewayError(
+            "All Command Code accounts are cooling down. Retry shortly or reset cooldowns in Settings.",
+            "rate-limit",
+            429,
+            true,
+          );
+        }
         throw new GatewayError("No enabled Command Code accounts available.", "unauthorized", 401, false);
       }
+      const candidates = selection.candidates;
 
       let assistantBlocks: GatewayContentBlock[] = [];
       let pendingCalls: Array<{ callId: string; name: string; input: Record<string, unknown> }> = [];
@@ -603,6 +646,7 @@ export async function runAgentTurn(args: {
 
       if (assistantBlocks.length > 0) {
         session.messages.push({ role: "assistant", content: assistantBlocks });
+        persist();
       }
 
       if (stepUsage) {
@@ -761,6 +805,7 @@ export async function runAgentTurn(args: {
           ],
         });
       }
+      if (outcomes.length > 0) persist();
 
       if (abortController.signal.aborted) {
         emitTurnEnd("interrupted");
@@ -768,11 +813,18 @@ export async function runAgentTurn(args: {
       }
     }
 
+    // Hitting the configured step budget is a normal stopping point, not a
+    // provider failure: report it in a form that does not render as an error.
     const limitMsg = `Reached maxTurns limit (${maxTurns}). Send another message to continue.`;
     emit(session.threadId, [
-      { kind: "provider.error", category: "max-turns", message: limitMsg, settlesTurn: true },
+      {
+        kind: "provider.warning",
+        category: "general",
+        summary: limitMsg,
+        details: limitMsg,
+      },
     ]);
-    emitTurnEnd("failed", limitMsg);
+    emitTurnEnd("completed");
   } catch (err) {
     if (abortController.signal.aborted) {
       emitTurnEnd("interrupted");
@@ -794,17 +846,6 @@ export async function runAgentTurn(args: {
   } finally {
     session.running = false;
     session.activeAbort = null;
-    try {
-      store.save({
-        providerThreadId: session.providerThreadId,
-        cwd: session.cwd,
-        model: options.model,
-        reasoningLevel: options.reasoningLevel,
-        messages: session.messages,
-        totalUsage: session.totalUsage,
-      });
-    } catch {
-      // Do not fail turn cleanup on transient disk save errors.
-    }
+    persist();
   }
 }

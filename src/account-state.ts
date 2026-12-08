@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { describeError, logWarn } from "./log.js";
 import {
   accountModelFitScore,
   detectAccountPlan,
@@ -179,8 +180,10 @@ export class AccountStateStore {
       } catch {
         // Ignore stat refresh error.
       }
-    } catch {
-      // Runtime state persistence should never break agent execution.
+    } catch (error) {
+      // Runtime state persistence must never break a turn, but a silent failure
+      // means cooldowns quietly stop being honoured, so it is reported.
+      logWarn(`failed to persist account runtime state: ${describeError(error)}`);
     }
   }
 
@@ -233,6 +236,10 @@ export class AccountStateStore {
    * Select candidate accounts for a request according to the active strategy.
    * When `modelMinimumPlan` is provided, accounts whose detected plan fits the
    * model rank ahead of insufficient-plan accounts.
+   *
+   * Selection does not write to disk: the round-robin cursor is runtime state
+   * whose loss only re-begins the rotation, and a read that silently persisted
+   * made every dispatch a disk write (and a cross-instance write race).
    */
   selectCandidates(
     accounts: readonly AccountCandidate[],
@@ -279,10 +286,13 @@ export class AccountStateStore {
 
     if (healthy.length > 0) {
       if (strategy === "round-robin" && healthy.length > 1) {
-        const offset = this.state.roundRobinCursor % healthy.length;
-        const rotated = [...healthy.slice(offset), ...healthy.slice(0, offset)];
+        // Advance the cursor over the stable account order, not over the
+        // healthy subset: a cooldown must not shift whose turn is next.
+        const cursor = this.state.roundRobinCursor % enabled.length;
         this.state.roundRobinCursor = (this.state.roundRobinCursor + 1) % 1_000_000_000;
-        this.save();
+        const rotated = [...enabled.slice(cursor), ...enabled.slice(0, cursor)].filter((account) =>
+          healthy.some((candidate) => candidate.id === account.id),
+        );
         if (options?.modelMinimumPlan) {
           rotated.sort((a, b) => fitScore(b) - fitScore(a));
         }
@@ -300,7 +310,10 @@ export class AccountStateStore {
       return a.cooldownUntil - b.cooldownUntil;
     });
 
-    return { candidates: [cooled[0]!.account], allCoolingDown: true };
+    // Everything is cooling down: report that instead of handing back one
+    // account that is known to fail, so the caller can wait out the soonest
+    // cooldown rather than burn a request.
+    return { candidates: [], allCoolingDown: true };
   }
 
   markSuccess(fingerprint: string, now = Date.now()): void {

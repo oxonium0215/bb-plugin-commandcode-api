@@ -36,14 +36,19 @@ export async function describeImageWithVisionModel(args: {
   strategy: AccountStrategy;
   signal?: AbortSignal;
 }): Promise<string> {
-  const { candidates } = args.accountStore.selectCandidates(
+  const selection = args.accountStore.selectCandidates(
     args.accounts,
     args.strategy,
     Date.now(),
     { modelMinimumPlan: args.visionModel.minimumPlan },
   );
+  const { candidates } = selection;
   if (candidates.length === 0) {
-    throw new Error("No enabled Command Code account available for image recognition.");
+    throw new Error(
+      selection.allCoolingDown
+        ? "All Command Code accounts are cooling down; image recognition is unavailable right now."
+        : "No enabled Command Code account available for image recognition.",
+    );
   }
 
   const dataUrl = `data:${args.mimeType};base64,${args.bytes.toString("base64")}`;

@@ -26,12 +26,15 @@ import {
   getPlanMonthlyCapUsd,
   getPlanRank,
 } from "../src/plan.js";
-import { ThreadSessionStore } from "../src/session-store.js";
+import { ThreadSessionStore, isStoredThreadRestorable } from "../src/session-store.js";
+import { compactHistory } from "../src/history.js";
 import { buildThreadIdentityDeltas } from "../src/identity.js";
 import { executeToolCall } from "../src/tools.js";
 import { providerUsageV1RpcContract, type AccountsStatePayload } from "../src/shared-contract.js";
 
 const tempDirs: string[] = [];
+
+type GatewayMessageLike = { role: string; content: unknown };
 
 function makeTempDir(prefix = "ccapi-test-"): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -177,6 +180,77 @@ describe("bb-plugin-commandcode-api", () => {
     const loaded = store.load("ccapi_abc");
     expect(loaded?.messages).toEqual([{ role: "user", content: "hello" }]);
     expect(loaded?.totalUsage.totalTokens).toBe(15);
+    expect(isStoredThreadRestorable(loaded)).toBe(true);
+  });
+
+  it("does not advertise an empty thread as restorable and removes discarded sessions", () => {
+    const dataDir = makeTempDir();
+    const store = new ThreadSessionStore(dataDir);
+    const empty = {
+      providerThreadId: "ccapi_empty",
+      cwd: "/repo",
+      messages: [],
+      totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+    };
+    store.save(empty);
+    expect(store.load("ccapi_empty")).not.toBeNull();
+    expect(isStoredThreadRestorable(store.load("ccapi_empty"))).toBe(false);
+    expect(isStoredThreadRestorable(null)).toBe(false);
+
+    store.remove("ccapi_empty");
+    expect(store.load("ccapi_empty")).toBeNull();
+  });
+
+  it("compacts history by offloading the oldest images and dropping the oldest turns", () => {
+    const image = "x".repeat(1_000);
+    const withImages: GatewayMessageLike[] = [
+      { role: "user", content: [{ type: "image", image, mimeType: "image/png" }] },
+      { role: "assistant", content: [{ type: "text", text: "seen" }] },
+      { role: "user", content: [{ type: "image", image, mimeType: "image/png" }] },
+      { role: "assistant", content: [{ type: "text", text: "seen" }] },
+    ];
+    const offloaded = compactHistory(withImages as never, { maxImageBytes: 1_500 });
+    const firstPart = (offloaded[0]!.content as Array<{ type: string }>)[0]!;
+    expect(firstPart.type).toBe("text");
+    const secondPart = (offloaded[2]!.content as Array<{ type: string }>)[0]!;
+    expect(secondPart.type).toBe("image");
+
+    const turns: GatewayMessageLike[] = [
+      { role: "user", content: "one".repeat(500) },
+      { role: "assistant", content: [{ type: "text", text: "one".repeat(500) }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "read_file", output: { type: "text", value: "x" } }] },
+      { role: "user", content: "two".repeat(500) },
+      { role: "assistant", content: [{ type: "text", text: "two".repeat(500) }] },
+    ];
+    const trimmed = compactHistory(turns as never, { maxChars: 2_500 });
+    expect(trimmed).toHaveLength(2);
+    expect((trimmed[0]!.content as string).startsWith("two")).toBe(true);
+
+    expect(compactHistory(turns as never, { maxChars: 1_000_000 })).toBe(turns);
+  });
+
+  it("compacts below the budget so repeated small additions do not rewrite history every turn", () => {
+    const image = "x".repeat(1_000);
+    const messages = (count: number): GatewayMessageLike[] =>
+      Array.from({ length: count }, (_, index) => ({
+        role: index % 2 === 0 ? "user" : "assistant",
+        content:
+          index % 2 === 0
+            ? [{ type: "image", image, mimeType: "image/png" }]
+            : [{ type: "text", text: "seen" }],
+      }));
+
+    // Six images exceed the 3_000-char budget, so compaction runs and must land
+    // well under it (75%) instead of at the boundary.
+    const compacted = compactHistory(messages(12) as never, { maxImageBytes: 3_000 });
+    const retained = (compacted as Array<{ content: Array<{ type: string }> }>).filter(
+      (message) => message.content.some((part) => part.type === "image"),
+    ).length;
+    expect(retained).toBeLessThanOrEqual(2);
+
+    // Adding one more exchange must not change the already-compacted history.
+    const grown = [...compacted, ...(messages(2) as never[])];
+    expect(compactHistory(grown as never, { maxImageBytes: 3_000 })).toBe(grown);
   });
 
   it("resolves deduplicated multi-account pool and respects disabled fingerprints", () => {
@@ -229,6 +303,40 @@ describe("bb-plugin-commandcode-api", () => {
     expect(store.selectCandidates(accounts, "round-robin", now + 35_000).candidates[0]?.id).toBe("3");
 
     expect(parseRetryAfterMs("45", "")).toBe(45_000);
+  });
+
+  it("reports an all-cooling-down pool instead of dispatching a known-failing account", () => {
+    const dir = makeTempDir();
+    const store = new AccountStateStore(join(dir, "account-state.json"));
+    const accounts = [
+      { id: "1", fingerprint: fingerprintKey("k1"), label: "A1", apiKey: "k1", source: "gui" as const, enabled: true, order: 0 },
+      { id: "2", fingerprint: fingerprintKey("k2"), label: "A2", apiKey: "k2", source: "gui" as const, enabled: true, order: 1 },
+    ];
+    const now = 2_000_000;
+    for (const account of accounts) {
+      store.markFailure(account.fingerprint, { category: "rate-limit", message: "429", retryAfterMs: 30_000 }, now);
+    }
+    const selection = store.selectCandidates(accounts, "failover", now + 1_000);
+    expect(selection.candidates).toEqual([]);
+    expect(selection.allCoolingDown).toBe(true);
+  });
+
+  it("keeps round-robin turns stable when an account enters cooldown", () => {
+    const dir = makeTempDir();
+    const store = new AccountStateStore(join(dir, "account-state.json"));
+    const accounts = [
+      { id: "1", fingerprint: fingerprintKey("k1"), label: "A1", apiKey: "k1", source: "gui" as const, enabled: true, order: 0 },
+      { id: "2", fingerprint: fingerprintKey("k2"), label: "A2", apiKey: "k2", source: "gui" as const, enabled: true, order: 1 },
+      { id: "3", fingerprint: fingerprintKey("k3"), label: "A3", apiKey: "k3", source: "gui" as const, enabled: true, order: 2 },
+    ];
+    const now = 3_000_000;
+    expect(store.selectCandidates(accounts, "round-robin", now).candidates.map((c) => c.id)).toEqual(["1", "2", "3"]);
+    expect(store.selectCandidates(accounts, "round-robin", now).candidates.map((c) => c.id)).toEqual(["2", "3", "1"]);
+    // A1 cools down; the rotation must continue over the full account order
+    // instead of shifting whose turn is next (cursor is at 2 here).
+    store.markFailure(accounts[0]!.fingerprint, { category: "rate-limit", message: "429", retryAfterMs: 60_000 }, now);
+    expect(store.selectCandidates(accounts, "round-robin", now).candidates.map((c) => c.id)).toEqual(["3", "2"]);
+    expect(store.selectCandidates(accounts, "round-robin", now).candidates.map((c) => c.id)).toEqual(["2", "3"]);
   });
 
   it("manages GUI accounts via server RPC without leaking raw keys", async () => {
@@ -411,6 +519,7 @@ describe("bb-plugin-commandcode-api", () => {
         activeAbort: null,
         running: false,
         queuedSteers: [],
+        discarded: false,
       };
 
       const deltas: unknown[] = [];
@@ -511,6 +620,7 @@ describe("bb-plugin-commandcode-api", () => {
         activeAbort: null,
         running: false,
         queuedSteers: [],
+        discarded: false,
       };
 
       const deltas: unknown[] = [];

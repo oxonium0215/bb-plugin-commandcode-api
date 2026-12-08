@@ -1,6 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GatewayMessage } from "./gateway.js";
+import { describeError, logWarn } from "./log.js";
 
 export interface StoredThreadState {
   providerThreadId: string;
@@ -21,6 +23,17 @@ function safeFileId(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
 
+/**
+ * A stored thread is only restorable if it actually holds a conversation. A
+ * freshly started thread writes an empty record so `turn/start` can find its
+ * cwd, but advertising that as restorable would be a lie.
+ */
+export function isStoredThreadRestorable(
+  state: StoredThreadState | null,
+): state is StoredThreadState {
+  return state !== null && Array.isArray(state.messages) && state.messages.length > 0;
+}
+
 export class ThreadSessionStore {
   private readonly dir: string;
 
@@ -39,16 +52,45 @@ export class ThreadSessionStore {
       const parsed = JSON.parse(raw) as StoredThreadState;
       if (!parsed || !Array.isArray(parsed.messages)) return null;
       return parsed;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        logWarn(`ignoring unreadable thread session ${providerThreadId}: ${describeError(error)}`);
+      }
       return null;
     }
   }
 
+  /**
+   * Write through a uniquely named temp file and rename into place, so two
+   * saves of the same thread never share a temp path and a reader never sees a
+   * half-written record.
+   */
   save(state: StoredThreadState): void {
     mkdirSync(this.dir, { recursive: true });
     const target = this.pathFor(state.providerThreadId);
-    const tmp = `${target}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(state), "utf8");
-    renameSync(tmp, target);
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(tmp, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+      renameSync(tmp, target);
+    } catch (error) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // Best-effort temp cleanup; the original failure is what matters.
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Drop a thread's history. Discarded and archived threads must stay gone:
+   * without this the next resume would resurrect them from disk.
+   */
+  remove(providerThreadId: string): void {
+    try {
+      rmSync(this.pathFor(providerThreadId), { force: true });
+    } catch (error) {
+      logWarn(`failed to remove thread session ${providerThreadId}: ${describeError(error)}`);
+    }
   }
 }

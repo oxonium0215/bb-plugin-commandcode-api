@@ -32,6 +32,7 @@ An ACP wrapper spawns `cmd -p` on every prompt, whereas `bb-plugin-commandcode-a
 | Built-in parallel tools | Spawns through CLI wrapper | `6` native in-process tools (`read_file`, `write_file`, multi-hunk `edit_file`, `grep`, `glob`, `bash`) + BB dynamic tools |
 | Permission modes | `2` global modes (`--yolo` on vs read-only) | `3` BB modes (`accept-edits`, `auto`, `full`) with workspace enforcement |
 | Session fork and branching | `0` (`fork: "none"`) | Supported (`fork: "tip"`, `thread/resume`, `thread/fork`) |
+| Turn-level history durability | Replayed from the session log on every spawn | Flushed after each exchange (`sessions/<id>.json`), plus a bounded inline-image/char budget per request |
 | Token usage granularity | Context fill only | `4` counters (`input`, `cached`, `output`, `reasoning` tokens) |
 | Concurrent accounts and failover | `1` active credential per host | `N` GUI/env keys (`failover` / `round-robin`, auto-cooldowns, `5h`/`wk`/`mo` limits) |
 | External binaries required | `2` packages (`cmd` CLI + ACP adapter on `PATH`) | `0` external binaries required |
