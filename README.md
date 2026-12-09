@@ -72,7 +72,12 @@ Outside `full` mode the provider enforces one boundary itself:
 - `bash` refuses to start in a working directory outside those same roots.
 - `permissionMode: "full"` or `permissionScope: "full"` removes the boundary.
 
-Commands are not sandboxed. Once `bash` starts, the command runs with the host user's permissions and can write outside the workspace, reach the network, or delete anything that user can. There is no filesystem or network isolation layer here, and `accept-edits` and `auto` differ only in who approves a tool call — both enforce the same workspace boundary.
+When a write or a `bash` working directory falls outside that boundary, the provider follows BB's `permissionEscalation` for the turn:
+
+- `ask` — it raises an approval interaction (`interaction/request`) naming the file change or the command, and waits for the answer. `allow_once` lets that single call through, `allow_for_session` adds the root BB granted to the thread's writable roots for the rest of the thread, and `deny` — or no answer within ten minutes — refuses the call.
+- `deny`, or a turn where BB sends no policy — the call is refused immediately, with the same message the tool would have shown.
+
+Commands are not sandboxed. Once `bash` starts, the command runs with the host user's permissions and can write outside the workspace, reach the network, or delete anything that user can. The approval covers the command and its working directory as stated to the user, not what the command goes on to do; there is no filesystem or network isolation layer here.
 
 Checkpoint forks are implemented: every turn boundary carries a `providerCheckpointId` (`ccapi:<providerThreadId>:<messageCount>`), and `thread/fork` slices the stored history at that point. This is what BB's rewind-and-edit uses — rewinding to an earlier message and editing it forks a new thread that starts from the history exactly as it stood at that turn.
 

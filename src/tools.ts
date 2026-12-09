@@ -8,6 +8,7 @@ import type {
   PermissionMode,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { GatewayToolDef } from "./gateway.js";
+import type { ApprovalDecision } from "./approvals.js";
 import { mcpManager } from "./mcp/manager.js";
 import { inferImageMimeType, isImageFilePath, MAX_VISION_IMAGE_BYTES } from "./vision.js";
 
@@ -26,6 +27,20 @@ export interface ToolRunContext {
   permissionScope?: string;
   /** Extra writable roots BB adds to the workspace boundary. */
   extraWriteRoots?: readonly string[];
+  /**
+   * Set only when BB's `permissionEscalation` allows prompting, so a tool that
+   * would leave the workspace asks instead of refusing. Absent means deny.
+   */
+  requestWriteApproval?: (args: {
+    reason: string;
+    itemId: string;
+    path?: string;
+    command?: string;
+  }) => Promise<ApprovalDecision>;
+  /** Records an `allow_for_session` decision as a writable root for the thread. */
+  grantWriteRoot?: (root: string) => void;
+  /** Provider item id of the tool call in flight, used as the approval subject. */
+  currentItemId?: string;
   threadId: string;
   providerThreadId: string;
   disallowedTools: ReadonlySet<string>;
@@ -66,6 +81,21 @@ export interface WriteBoundary {
   extraRoots: readonly string[];
 }
 
+export interface WriteEscalation {
+  request: (args: {
+    reason: string;
+    itemId: string;
+    path?: string;
+    command?: string;
+  }) => Promise<ApprovalDecision>;
+  grant: (root: string) => void;
+  itemId: string;
+  /** Root granted for the session when BB answers `allow_for_session`. */
+  grantRoot: string;
+  /** Set for bash: the subject is the command, not a path. */
+  command?: string;
+}
+
 /**
  * What this provider actually enforces: file tools may only touch paths inside
  * the workspace (or a root BB added to it), unless the turn runs with `full`
@@ -83,16 +113,55 @@ export function checkWriteBoundary(boundary: WriteBoundary, absPath: string): st
   return `Permission denied: "${absPath}" is outside the writable roots (${boundary.cwd}) in ${boundary.permissionMode} mode.`;
 }
 
-function assertWriteAllowed(ctx: ToolRunContext, absPath: string): string | null {
-  return checkWriteBoundary(
-    {
-      cwd: ctx.cwd,
-      permissionMode: ctx.permissionMode,
-      permissionScope: ctx.permissionScope,
-      extraRoots: ctx.extraWriteRoots ?? [],
-    },
-    absPath,
-  );
+function writeBoundaryOf(ctx: ToolRunContext): WriteBoundary {
+  return {
+    cwd: ctx.cwd,
+    permissionMode: ctx.permissionMode,
+    permissionScope: ctx.permissionScope,
+    extraRoots: ctx.extraWriteRoots ?? [],
+  };
+}
+
+/**
+ * The boundary decision, with BB asked first when the turn allows prompts.
+ * Returns the refusal message, or null when the write may proceed.
+ */
+export async function resolveWriteBoundary(args: {
+  boundary: WriteBoundary;
+  absPath: string;
+  escalation?: WriteEscalation;
+}): Promise<string | null> {
+  const refusal = checkWriteBoundary(args.boundary, args.absPath);
+  if (refusal === null) return null;
+  if (args.escalation === undefined) return refusal;
+
+  const { escalation } = args;
+  const decision = await escalation.request({
+    reason: refusal,
+    itemId: escalation.itemId,
+    ...(escalation.command === undefined ? { path: args.absPath } : { command: escalation.command }),
+  });
+  if (decision === "deny") return `${refusal} BB declined the approval request.`;
+  if (decision === "allow_for_session") escalation.grant(escalation.grantRoot);
+  return null;
+}
+
+async function escalateWrite(
+  ctx: ToolRunContext,
+  absPath: string,
+  opts: { grantRoot: string; command?: string },
+): Promise<string | null> {
+  const escalation: WriteEscalation | undefined =
+    ctx.requestWriteApproval === undefined || ctx.currentItemId === undefined
+      ? undefined
+      : {
+          request: ctx.requestWriteApproval,
+          grant: (root) => ctx.grantWriteRoot?.(root),
+          itemId: ctx.currentItemId,
+          grantRoot: opts.grantRoot,
+          ...(opts.command === undefined ? {} : { command: opts.command }),
+        };
+  return resolveWriteBoundary({ boundary: writeBoundaryOf(ctx), absPath, ...(escalation ? { escalation } : {}) });
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -428,7 +497,7 @@ async function execWriteFile(args: Record<string, unknown>, ctx: ToolRunContext)
     };
   }
   const absPath = resolveTargetPath(ctx.cwd, rawPath);
-  const permErr = assertWriteAllowed(ctx, absPath);
+  const permErr = await escalateWrite(ctx, absPath, { grantRoot: dirname(absPath) });
   if (permErr) {
     return {
       output: permErr,
@@ -485,7 +554,7 @@ async function execEditFile(args: Record<string, unknown>, ctx: ToolRunContext):
     };
   }
   const absPath = resolveTargetPath(ctx.cwd, rawPath);
-  const permErr = assertWriteAllowed(ctx, absPath);
+  const permErr = await escalateWrite(ctx, absPath, { grantRoot: dirname(absPath) });
   if (permErr) {
     return {
       output: permErr,
@@ -782,7 +851,7 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
     };
   }
   const runCwd = resolveTargetPath(ctx.cwd, asString(args.cwd) ?? ".");
-  const permErr = assertWriteAllowed(ctx, runCwd);
+  const permErr = await escalateWrite(ctx, runCwd, { grantRoot: runCwd, command });
   if (permErr) {
     return {
       output: permErr,

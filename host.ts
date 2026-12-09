@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import {
+  BRIDGE_INBOUND_REQUEST_METHODS,
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_REQUEST_METHODS,
   PROVIDER_BRIDGE_PROTOCOL_VERSION,
@@ -46,6 +47,12 @@ import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capab
 import { trimTrailingDanglingToolCalls } from "./src/tool-repair.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
 import { withNoTurnFallback } from "./src/deltas.js";
+import { orphanedSessionOnRestart } from "./src/session-gc.js";
+import {
+  readApprovalResolution,
+  SessionGrantStore,
+  type ApprovalAnswer,
+} from "./src/approvals.js";
 import { buildThreadIdentityDeltas } from "./src/identity.js";
 import { describeError, logWarn } from "./src/log.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
@@ -126,6 +133,81 @@ const emitDeltas = (threadId: string, deltas: ThreadDelta[]) => {
 const toolCallTracker = createPendingToolCallTracker({
   sendToolCall: (request) => io.send(request as unknown as JsonRpcMessage),
 });
+
+/** How long a turn waits for BB to answer an approval prompt before denying. */
+const APPROVAL_TIMEOUT_MS = 10 * 60_000;
+
+/** Session-scoped write grants BB handed out for a thread. */
+const approvalGrants = new SessionGrantStore();
+
+const pendingApprovals = new Map<string, (result: unknown) => void>();
+let approvalRequestSeq = 0;
+
+/**
+ * Asks BB for permission through the bridge's inbound `interaction/request`.
+ * BB answers with the approval resolution, and a missing or late answer is
+ * read as a refusal: an unanswered prompt must never greenlight a write.
+ */
+function requestApprovalFromBb(args: {
+  threadId: string;
+  providerThreadId: string;
+  reason: string;
+  itemId: string;
+  path?: string;
+  command?: string;
+}): Promise<ApprovalAnswer> {
+  const payload =
+    args.command === undefined
+      ? {
+          kind: "approval",
+          availableDecisions: ["allow_once", "allow_for_session", "deny"],
+          reason: args.reason,
+          subject: {
+            kind: "file_change",
+            itemId: args.itemId,
+            sessionGrant: null,
+            writeScope: args.path ?? null,
+          },
+        }
+      : {
+          kind: "approval",
+          availableDecisions: ["allow_once", "allow_for_session", "deny"],
+          reason: args.reason,
+          subject: {
+            kind: "command",
+            itemId: args.itemId,
+            command: args.command,
+            cwd: null,
+            actions: [{ type: "unknown", command: args.command }],
+            sessionGrant: null,
+          },
+        };
+  const id = `interaction_${++approvalRequestSeq}`;
+
+  return new Promise<ApprovalAnswer>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingApprovals.delete(id);
+      logWarn(`approval ${id} timed out on ${args.threadId}; denying the write`);
+      resolve({ decision: "deny", writeRoots: [] });
+    }, APPROVAL_TIMEOUT_MS);
+    timer.unref?.();
+    pendingApprovals.set(id, (result) => {
+      clearTimeout(timer);
+      pendingApprovals.delete(id);
+      resolve(readApprovalResolution(result));
+    });
+    io.send({
+      jsonrpc: "2.0",
+      id,
+      method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
+      params: {
+        threadId: args.threadId,
+        providerThreadId: args.providerThreadId,
+        payload,
+      },
+    } as unknown as JsonRpcMessage);
+  });
+}
 
 let bridgeDataDir: string = process.cwd();
 let sessionStore: ThreadSessionStore | null = null;
@@ -369,6 +451,14 @@ async function handleRequest(request: { id: string | number; method: string; par
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
       const p = parsed.data;
       const providerThreadId = `ccapi_${randomUUID().replace(/-/g, "")}`;
+      // BB reaching `thread/start` again for a live thread means it reset the
+      // context (`/clear`). The previous session is unreachable from the thread
+      // from then on, so leaving its file for the TTL prune is just disk churn.
+      const orphan = orphanedSessionOnRestart(liveSessions.get(p.threadId), providerThreadId);
+      if (orphan !== null) {
+        getStore().remove(orphan);
+        approvalGrants.clear(p.threadId);
+      }
       const session: LiveThreadSession = {
         threadId: p.threadId,
         providerThreadId,
@@ -568,6 +658,10 @@ async function handleRequest(request: { id: string | number; method: string; par
         store: getStore(),
         toolCallTracker,
         emit: emitDeltas,
+        approvals: {
+          grants: approvalGrants,
+          ask: (request) => requestApprovalFromBb({ ...request, providerThreadId: session.providerThreadId }),
+        },
         accountStore: getAccountStore(),
       })
         .catch((error) => logWarn(`turn failed on ${p.threadId}: ${describeError(error)}`))
@@ -678,6 +772,13 @@ const handleLine = createBridgeLineHandler({
     const resp: BridgeJsonRpcResponse | null = decodeBridgeJsonRpcResponse(parsed);
     if (resp && toolCallTracker.handleToolCallResponse(resp)) {
       return;
+    }
+    if (resp) {
+      const settle = pendingApprovals.get(String(resp.id));
+      if (settle !== undefined) {
+        settle("result" in resp ? resp.result : null);
+        return;
+      }
     }
     const req = requestEnvelopeSchema.safeParse(parsed);
     if (!req.success) {

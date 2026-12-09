@@ -15,7 +15,13 @@ import {
   type AccountStrategy,
 } from "./account-state.js";
 import { resolveCommandCodeAccountPool } from "./auth.js";
+import {
+  resolveEscalationPolicy,
+  type ApprovalAnswer,
+  type SessionGrantStore,
+} from "./approvals.js";
 import { buildProviderCheckpointId } from "./checkpoints.js";
+import { buildRateLimitDelta } from "./rate-limits.js";
 import { DEFAULT_BASE_URL, DEFAULT_MAX_TURNS } from "./constants.js";
 import {
   GatewayError,
@@ -416,14 +422,33 @@ export async function runAgentTurn(args: {
   store: ThreadSessionStore;
   toolCallTracker: PendingToolCallTracker;
   emit: EmitDeltasFn;
+  /**
+   * BB's approval channel for this turn. Absent means the provider refuses
+   * anything outside the workspace instead of prompting.
+   */
+  approvals?: {
+    ask: (request: {
+      threadId: string;
+      providerThreadId: string;
+      reason: string;
+      itemId: string;
+      path?: string;
+      command?: string;
+    }) => Promise<ApprovalAnswer>;
+    grants: SessionGrantStore;
+  };
   accountStore?: AccountStateStore;
   onAccountSwitch?: (info: { fromLabel: string; toLabel: string; reason: string }) => void;
 }): Promise<void> {
   const { session, options, store, toolCallTracker, emit } = args;
   session.options = options;
-  session.running = true;
+  const approvals = args.approvals;
+  // `ask` only when BB's runtime policy allows a prompt; anything else keeps
+  // the old behaviour of refusing writes outside the workspace.
+  const approvalPolicy = approvals === undefined ? "deny" : resolveEscalationPolicy(options);
 
   const abortController = new AbortController();
+  session.running = true;
   session.activeAbort = abortController;
 
   /**
@@ -849,6 +874,17 @@ export async function runAgentTurn(args: {
             });
             if (!stepEmitted && attemptIdx + 1 < candidates.length) {
               const nextCandidate = candidates[attemptIdx + 1]!;
+              emit(session.threadId, [
+                buildRateLimitDelta(
+                  {
+                    accountLabel: candidate.label,
+                    accountKey: maskApiKey(candidate.apiKey),
+                    reason: err.message,
+                    ...(err.retryAfterMs === undefined ? {} : { retryAfterMs: err.retryAfterMs }),
+                  },
+                  "warning",
+                ),
+              ]);
               args.onAccountSwitch?.({
                 fromLabel: candidate.label,
                 toLabel: nextCandidate.label,
@@ -857,6 +893,17 @@ export async function runAgentTurn(args: {
               continue;
             }
             if (attemptErrors.length > 1) {
+              emit(session.threadId, [
+                buildRateLimitDelta(
+                  {
+                    accountLabel: candidate.label,
+                    accountKey: maskApiKey(candidate.apiKey),
+                    reason: err.message,
+                    ...(err.retryAfterMs === undefined ? {} : { retryAfterMs: err.retryAfterMs }),
+                  },
+                  "blocked",
+                ),
+              ]);
               throw new GatewayError(
                 `All ${attemptErrors.length} Command Code accounts failed: ${attemptErrors
                   .map((e) => `${e.label} (${e.keyPreview}): ${e.message}`)
@@ -950,7 +997,46 @@ export async function runAgentTurn(args: {
           cwd: session.cwd,
           permissionMode: options.permissionMode,
           permissionScope: session.options.permissionScope,
-          extraWriteRoots,
+          extraWriteRoots: [...extraWriteRoots, ...(approvals?.grants.list(session.threadId) ?? [])],
+          currentItemId: itemId,
+          ...(approvals !== undefined && approvalPolicy === "ask"
+            ? {
+                requestWriteApproval: async (req: {
+                  reason: string;
+                  itemId: string;
+                  path?: string;
+                  command?: string;
+                }) => {
+                  // A cancelled turn must not sit in the prompt for the full
+                  // approval timeout: the abort wins and reads as a refusal.
+                  const answer = await Promise.race([
+                    approvals.ask({
+                      threadId: session.threadId,
+                      providerThreadId: session.providerThreadId,
+                      reason: req.reason,
+                      itemId: req.itemId,
+                      ...(req.path === undefined ? {} : { path: req.path }),
+                      ...(req.command === undefined ? {} : { command: req.command }),
+                    }),
+                    new Promise<ApprovalAnswer>((resolve) => {
+                      const deny: ApprovalAnswer = { decision: "deny", writeRoots: [] };
+                      if (abortController.signal.aborted) {
+                        resolve(deny);
+                        return;
+                      }
+                      abortController.signal.addEventListener("abort", () => resolve(deny), { once: true });
+                    }),
+                  ]);
+                  // BB names the roots it granted; record them so later calls in
+                  // this thread see the boundary BB agreed to.
+                  if (answer.writeRoots.length > 0) {
+                    approvals.grants.add(session.threadId, answer.writeRoots);
+                  }
+                  return answer.decision;
+                },
+                grantWriteRoot: (root: string) => approvals.grants.add(session.threadId, [root]),
+              }
+            : {}),
           threadId: session.threadId,
           providerThreadId: session.providerThreadId,
           disallowedTools: session.disallowedTools,
