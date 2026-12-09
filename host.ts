@@ -19,6 +19,7 @@ import {
   providerMaintenanceParamsSchema,
   runBridgeRequest,
   skillsConfigureParamsSchema,
+  threadBackgroundTaskStopParamsSchema,
   threadDiscardParamsSchema,
   threadForkParamsSchema,
   threadResumeParamsSchema,
@@ -40,11 +41,13 @@ import {
 } from "./src/account-state.js";
 import { runAgentTurn, type LiveThreadSession } from "./src/agent.js";
 import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth.js";
+import { parseProviderCheckpointId, resolveCheckpointSlice } from "./src/checkpoints.js";
+import { trimTrailingDanglingToolCalls } from "./src/tool-repair.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
 import { buildThreadIdentityDeltas } from "./src/identity.js";
 import { describeError, logWarn } from "./src/log.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
-import { listAccessibleModels, toAvailableModels } from "./src/models.js";
+import { listAccessibleModels, toAvailableModels, withSelectedModel } from "./src/models.js";
 import { detectAccountPlan, formatUsageResult, isPlanCacheFresh } from "./src/plan.js";
 import { isStoredThreadRestorable, ThreadSessionStore } from "./src/session-store.js";
 import { hostRpcContract } from "./src/shared-contract.js";
@@ -118,6 +121,8 @@ const toolCallTracker = createPendingToolCallTracker({
 
 let bridgeDataDir: string = process.cwd();
 let sessionStore: ThreadSessionStore | null = null;
+/** Pruning is a startup chore; once per process is enough. */
+let prunedSessionFiles = false;
 let accountStateStore: AccountStateStore | null = null;
 const liveSessions = new Map<string, LiveThreadSession>();
 /** In-flight turns, so shutdown can wait for their final save. */
@@ -229,7 +234,7 @@ async function handleRequest(request: { id: string | number; method: string; par
           threadArchive: false,
           threadRename: false,
           threadGoalClear: false,
-          fork: "tip",
+          fork: "checkpoint",
           approvalEnforcedBy: "runtime",
           grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
           steerMode: "queue",
@@ -263,8 +268,9 @@ async function handleRequest(request: { id: string | number; method: string; par
         baseURL,
         http1,
       });
-      const models = toAvailableModels(
-        await listAccessibleModels({ baseURL, accountPlans: plans }),
+      const models = withSelectedModel(
+        toAvailableModels(await listAccessibleModels({ baseURL, accountPlans: plans })),
+        parsed.data.selectedModel,
       );
       io.sendResult(request.id, { models, selectedOnlyModels: [] });
       return;
@@ -425,20 +431,26 @@ async function handleRequest(request: { id: string | number; method: string; par
       const parsed = threadForkParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
       const p = parsed.data;
-      if (p.sourceProviderCheckpointId !== undefined) {
+      const checkpointId = p.sourceProviderCheckpointId;
+      const sourceProviderThreadId =
+        p.sourceProviderThreadId ??
+        (checkpointId === undefined
+          ? undefined
+          : parseProviderCheckpointId(checkpointId)?.providerThreadId);
+      if (sourceProviderThreadId === undefined) {
         io.sendError(
           request.id,
           BRIDGE_JSON_RPC_ERRORS.FORK_CHECKPOINT_UNSUPPORTED,
-          "Checkpoint fork is not supported by commandcode-api.",
+          `Checkpoint ${checkpointId} is not a commandcode-api checkpoint.`,
         );
         return;
       }
       const sourceLive = Array.from(liveSessions.values()).find(
-        (s) => s.providerThreadId === p.sourceProviderThreadId,
+        (s) => s.providerThreadId === sourceProviderThreadId,
       );
-      const sourceStored = sourceLive ?? getStore().load(p.sourceProviderThreadId);
+      const sourceStored = sourceLive ?? getStore().load(sourceProviderThreadId);
       if (!sourceStored || sourceStored.messages.length === 0) {
-        const msg = `Cannot fork: thread ${p.sourceProviderThreadId} has no stored session.`;
+        const msg = `Cannot fork: thread ${sourceProviderThreadId} has no stored session.`;
         io.sendError(
           request.id,
           BRIDGE_JSON_RPC_ERRORS.SESSION_NOT_RESTORABLE,
@@ -447,8 +459,28 @@ async function handleRequest(request: { id: string | number; method: string; par
         );
         return;
       }
+      let forkMessages = sourceStored.messages;
+      if (checkpointId !== undefined) {
+        const sliced = resolveCheckpointSlice({
+          sourceProviderThreadId,
+          messages: sourceStored.messages,
+          checkpointId,
+        });
+        if (!sliced.ok) {
+          io.sendError(
+            request.id,
+            BRIDGE_JSON_RPC_ERRORS.FORK_CHECKPOINT_UNSUPPORTED,
+            `Checkpoint ${checkpointId} cannot be forked: ${sliced.reason}.`,
+          );
+          return;
+        }
+        // A checkpoint can land on an assistant message whose tool-calls never
+        // got results (an interrupted turn, or a store written before the turn
+        // repaired them); the fork must not inherit that dangling call.
+        forkMessages = trimTrailingDanglingToolCalls(sliced.messages);
+      }
       const providerThreadId = `ccapi_${randomUUID().replace(/-/g, "")}`;
-      const clonedMessages = structuredClone(sourceStored.messages);
+      const clonedMessages = structuredClone(forkMessages);
       const clonedUsage = { ...sourceStored.totalUsage };
       const session: LiveThreadSession = {
         threadId: p.threadId,
@@ -474,7 +506,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         messages: clonedMessages,
         totalUsage: clonedUsage,
       });
-      io.sendResult(request.id, { providerThreadId, sessionRestorable: true });
+      io.sendResult(request.id, { providerThreadId, sessionRestorable: clonedMessages.length > 0 });
       emitDeltas(p.threadId, buildThreadIdentityDeltas(providerThreadId));
       return;
     }
@@ -516,6 +548,7 @@ async function handleRequest(request: { id: string | number; method: string; par
       // messages on the same history.
       session.running = true;
       session.activeTurnRequestId = request.id;
+      session.activeTurnClientRequestId = p.clientRequestId;
       emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
       io.sendResult(request.id, { threadId: p.threadId });
 
@@ -531,6 +564,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         .catch((error) => logWarn(`turn failed on ${p.threadId}: ${describeError(error)}`))
         .finally(() => {
           session.activeTurnRequestId = null;
+          session.activeTurnClientRequestId = null;
           runningTurns.delete(turn);
         });
       runningTurns.add(turn);
@@ -544,6 +578,23 @@ async function handleRequest(request: { id: string | number; method: string; par
       const session = liveSessions.get(p.threadId);
       if (!session || !session.running) {
         const msg = "No active turn to steer.";
+        const data: BridgeErrorData = {
+          recovery: { kind: "staleTurn", message: msg, retryable: false },
+        };
+        io.sendError(request.id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, msg, data);
+        return;
+      }
+      // A steer can arrive for a turn BB already saw end: the id it names is
+      // no longer the running turn, so queueing it would feed the next turn.
+      const expectedTurnId = typeof p.expectedTurnId === "string" ? p.expectedTurnId : "";
+      const activeTurnClientRequestId = session.activeTurnClientRequestId;
+      if (
+        expectedTurnId.length > 0 &&
+        typeof activeTurnClientRequestId === "string" &&
+        activeTurnClientRequestId.length > 0 &&
+        expectedTurnId !== activeTurnClientRequestId
+      ) {
+        const msg = "That turn already ended.";
         const data: BridgeErrorData = {
           recovery: { kind: "staleTurn", message: msg, retryable: false },
         };
@@ -569,6 +620,15 @@ async function handleRequest(request: { id: string | number; method: string; par
           liveSessions.delete(parsed.data.threadId);
         }
       }
+      io.sendResult(request.id, { ok: true });
+      return;
+    }
+
+    case BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop: {
+      const parsed = threadBackgroundTaskStopParamsSchema.safeParse(request.params ?? {});
+      if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
+      // This provider runs no background task families, so there is never one to
+      // stop: ack anyway, or BB would report a stop that failed.
       io.sendResult(request.id, { ok: true });
       return;
     }
@@ -648,6 +708,11 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
   start: (ctx) => {
     bridgeDataDir = ctx.dataDir;
     sessionStore = new ThreadSessionStore(ctx.dataDir);
+    if (!prunedSessionFiles) {
+      prunedSessionFiles = true;
+      const removed = sessionStore.pruneSessions();
+      if (removed > 0) logWarn(`pruned ${removed} orphaned thread session file(s)`);
+    }
     accountStateStore = new AccountStateStore(resolveSharedStateFile(ctx.dataDir));
   },
   handleLine,
