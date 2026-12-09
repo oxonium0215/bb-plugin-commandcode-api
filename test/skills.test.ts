@@ -151,9 +151,9 @@ describe("buildSystemPrompt", () => {
     );
     expect(prompt).toContain("running directly inside BB");
     expect(prompt).toContain("Be terse.");
-    // The workspace root rides last so a new worktree only changes the tail of
-    // the request prefix, which is what the provider's cache keys on.
-    expect(prompt.trimEnd().endsWith("Workspace root: C:\\work\\repo")).toBe(true);
+    // No workspace path: it changes with every worktree, and a line here would
+    // invalidate the cached request prefix on the first step of each directory.
+    expect(prompt).not.toContain("Workspace root");
   });
 
   it("drops the provider base prompt when BB asks to replace instructions", () => {
@@ -165,7 +165,7 @@ describe("buildSystemPrompt", () => {
       }),
     );
     expect(prompt).not.toContain("running directly inside BB");
-    expect(prompt).toContain("Workspace root: C:\\work\\repo");
+    expect(prompt).not.toContain("Workspace root");
     expect(prompt).toContain("You are a wiki editor.");
   });
 

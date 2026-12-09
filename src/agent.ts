@@ -60,15 +60,38 @@ const BASE_SYSTEM_PROMPT = [
   "Only report file paths, symbols, behaviors, and test outputs directly observed from tool results.",
 ].join("\n");
 
+/** Short stable fingerprint, for telling one request prefix from another. */
+function hashText(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
+
+/**
+ * Tell the model where it is, in the first user message rather than the system
+ * prompt. The system prompt feeds the provider's prefix cache; the working
+ * directory changes with every worktree, so a line there would cost the whole
+ * cached prefix on the first step of each new directory.
+ */
+export function announceWorkspace(message: GatewayMessage, cwd: string): void {
+  if (message.role !== "user") return;
+  const line = `Workspace root: ${cwd}`;
+  if (typeof message.content === "string") {
+    message.content = `${line}\n\n${message.content}`;
+    return;
+  }
+  if (!Array.isArray(message.content)) return;
+  const parts = message.content as Array<
+    { type: "text"; text: string } | { type: "image"; image: string; mimeType: string }
+  >;
+  const first = parts[0];
+  if (first && first.type === "text") first.text = `${line}\n\n${first.text}`;
+  else parts.unshift({ type: "text", text: line });
+}
+
 /**
  * One line per turn with the numbers the harness benchmarks score: how many
  * model steps it took and how many tokens they cost. Nothing here is
  * user-visible; it exists so runs can be compared instead of guessed at.
  */
-/** Short stable fingerprint, for telling one request prefix from another. */
-function hashText(text: string): string {
-  return createHash("sha256").update(text).digest("hex").slice(0, 12);
-}
 function logTurnSummary(
   session: LiveThreadSession,
   status: string,
@@ -89,7 +112,9 @@ function logTurnSummary(
     ].join(" "),
   );
 }
-export interface LiveThreadSession {  threadId: string;
+
+export interface LiveThreadSession {
+  threadId: string;
   providerThreadId: string;
   cwd: string;
   options: BridgeExecutionOptions;
@@ -131,7 +156,6 @@ export function buildSystemPrompt(session: LiveThreadSession): string {
     session.options.promptMode === "plan"
       ? "\n\n[Plan mode] Analyze and propose a clear plan before modifying files unless explicitly asked to execute."
       : "";
-  const cwdLine = `\nWorkspace root: ${session.cwd}`;
 
   // `replace` means BB's instructions stand in for this provider's own base
   // prompt. With no instructions to replace it with, the base stays.
@@ -143,10 +167,10 @@ export function buildSystemPrompt(session: LiveThreadSession): string {
   const skills = skillRegistry.renderPromptSection();
   if (skills) parts.push(skills);
 
-  // Last on purpose. The provider caches the request prefix, and the working
-  // directory changes with every worktree: keeping it here costs one cached
-  // block instead of invalidating the base prompt and tool schemas behind it.
-  parts.push(cwdLine.trim());
+  // No working directory here: the provider caches the request prefix, and a
+  // path that changes with every worktree would invalidate the base prompt and
+  // the tool schemas behind it. The workspace is announced in the first user
+  // message instead, where a change costs only the tail.
 
   return parts.join("\n\n");
 }
@@ -399,19 +423,19 @@ export async function runAgentTurn(args: {
       { kind: "turn.mainRun", state: "running" },
     ]);
 
-    session.messages.push(
-      await prepareGatewayUserMessage({
-        input: args.input,
-        imageCapable: modelInfo.imageInput,
-        visionModel: configuredVisionModel,
-        baseURL,
-        http1,
-        accounts: pool.accounts,
-        accountStore,
-        strategy,
-        signal: abortController.signal,
-      }),
-    );
+    const openingMessage = await prepareGatewayUserMessage({
+      input: args.input,
+      imageCapable: modelInfo.imageInput,
+      visionModel: configuredVisionModel,
+      baseURL,
+      http1,
+      accounts: pool.accounts,
+      accountStore,
+      strategy,
+      signal: abortController.signal,
+    });
+    if (session.messages.length === 0) announceWorkspace(openingMessage, session.cwd);
+    session.messages.push(openingMessage);
     persist();
 
     const tools = buildToolDefinitions(session.dynamicTools, session.disallowedTools, session.cwd);
