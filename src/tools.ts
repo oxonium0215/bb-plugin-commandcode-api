@@ -465,7 +465,16 @@ async function execReadFile(args: Record<string, unknown>, ctx: ToolRunContext):
     if (start > lines.length) {
       return {
         output: `File has ${lines.length} lines; start_line ${start} is past EOF.`,
-        isError: false,
+        isError: true,
+        readOnly: true,
+        uiItem,
+      };
+    }
+    if (end < start) {
+      // Silently printing an empty range looks like an empty file.
+      return {
+        output: `end_line ${end} is before start_line ${start}; nothing to show.`,
+        isError: true,
         readOnly: true,
         uiItem,
       };
@@ -677,7 +686,7 @@ function runSubprocess(
   timeoutMs: number,
   signal: AbortSignal,
   onOutputDelta?: (text: string) => void,
-): Promise<{ code: number | null; output: string; timedOut: boolean; aborted: boolean }> {
+): Promise<{ code: number | null; output: string; timedOut: boolean; aborted: boolean; spawnError: string }> {
   return new Promise((resolvePromise) => {
     const child = spawn(command, [...args], {
       cwd,
@@ -688,6 +697,7 @@ function runSubprocess(
 
     let stdout = "";
     let stderr = "";
+    let spawnError = "";
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -734,11 +744,15 @@ function runSubprocess(
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
-      const combined = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
-      resolvePromise({ code, output: combined, timedOut, aborted });
+      const combined = [spawnError, stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
+      resolvePromise({ code, output: combined, timedOut, aborted, spawnError });
     };
 
-    child.on("error", (err) => finish(1));
+    child.on("error", (err) => {
+      // Without this the caller only saw "exit code 1" and had no idea why.
+      spawnError = `Failed to start ${command}: ${err.message}`;
+      finish(1);
+    });
     child.on("close", (code) => finish(code));
   });
 }
@@ -760,13 +774,42 @@ async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   const filesOnly = asBoolean(args.files_only) === true;
   const maxResults = Math.max(1, Math.min(200, Math.floor(asNumber(args.max_results) ?? 60)));
 
+  let targetIsFile: boolean;
+  try {
+    targetIsFile = statSync(target).isFile();
+  } catch {
+    return {
+      output: `Path does not exist: ${target}`,
+      isError: true,
+      readOnly: true,
+      uiItem: { type: "search", mode: "content", query: pattern, path: target },
+    };
+  }
+
+  // Compile the pattern up front: ripping through the fallback with a broken
+  // expression used to throw out of the tool and fail the whole turn.
+  let matcher: RegExp;
+  try {
+    matcher = regex
+      ? new RegExp(pattern, caseSensitive ? "" : "i")
+      : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "" : "i");
+  } catch (err) {
+    return {
+      output: `Invalid regular expression ${JSON.stringify(pattern)}: ${err instanceof Error ? err.message : String(err)}`,
+      isError: true,
+      readOnly: true,
+      uiItem: { type: "search", mode: "content", query: pattern, path: target },
+    };
+  }
+
   const rgArgs = ["--no-heading", "--color=never"];
   if (filesOnly) rgArgs.push("--files-with-matches");
   else rgArgs.push("--line-number");
   if (!regex) rgArgs.push("--fixed-strings");
   if (!caseSensitive) rgArgs.push("--ignore-case");
   if (globFilter) rgArgs.push("--glob", globFilter);
-  rgArgs.push("-m", String(maxResults), pattern, target);
+  // `-e` keeps a pattern that starts with a dash from being read as a flag.
+  rgArgs.push("-m", String(maxResults), "-e", pattern, target);
 
   const uiItem: DeltaItemShape = {
     type: "search",
@@ -777,7 +820,8 @@ async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Pro
 
   try {
     const res = await runSubprocess("rg", rgArgs, ctx.cwd, 20_000, ctx.signal);
-    if (res.code === 0 || res.code === 1) {
+    // A spawn failure (rg not installed) used to look like "no matches"; fall through instead.
+    if (!res.spawnError && (res.code === 0 || res.code === 1)) {
       const lines = res.output ? res.output.split(/\r?\n/).slice(0, maxResults) : [];
       return {
         output: lines.length > 0 ? truncateText(lines.join("\n"), MAX_READ_BYTES) : "(no matches)",
@@ -790,11 +834,8 @@ async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Pro
     // Fall through to pure Node grep when rg is unavailable.
   }
 
-  const matcher = regex
-    ? new RegExp(pattern, caseSensitive ? "" : "i")
-    : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), caseSensitive ? "" : "i");
   const globRe = globFilter ? globToRegExp(globFilter) : null;
-  const files = statSync(target).isFile() ? [target] : collectFiles(target);
+  const files = targetIsFile ? [target] : collectFiles(target);
   const out: string[] = [];
 
   for (const file of files) {
@@ -825,7 +866,8 @@ async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Pro
 }
 
 async function execGlob(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
-  const pattern = asString(args.pattern) ?? "*";
+  // An empty pattern reads as "everything" rather than "nothing".
+  const pattern = asString(args.pattern)?.trim() || "*";
   const root = resolveTargetPath(ctx.cwd, asString(args.path) ?? ".");
   const maxResults = Math.max(1, Math.min(500, Math.floor(asNumber(args.max_results) ?? 150)));
   const re = globToRegExp(pattern);
@@ -873,7 +915,7 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   const t0 = Date.now();
   const res = await runSubprocess(shellExe, shellArgs, runCwd, timeoutMs, ctx.signal, ctx.onOutputDelta);
   const durationMs = Date.now() - t0;
-  const exitCode = res.code ?? (res.timedOut || res.aborted ? 1 : 0);
+  const exitCode = res.code ?? (res.timedOut || res.aborted || res.spawnError ? 1 : 0);
   const body = res.timedOut
     ? `[Timed out after ${timeoutMs}ms]\n${res.output}`
     : res.aborted

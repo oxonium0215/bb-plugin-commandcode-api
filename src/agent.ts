@@ -11,6 +11,7 @@ import {
   AccountStateStore,
   ensureAccountPlans,
   maskApiKey,
+  selectCandidatesWithWait,
   type AccountCandidate,
   type AccountStrategy,
 } from "./account-state.js";
@@ -49,6 +50,7 @@ import {
   executeToolCall,
   isReadOnlyToolName,
   type PendingToolCallTracker,
+  type ToolExecutionOutcome,
   type ToolRunContext,
 } from "./tools.js";
 import { appendUnansweredToolResults } from "./tool-repair.js";
@@ -415,6 +417,29 @@ export async function prepareGatewayUserMessage(args: {
   return await promptInputToGatewayUserMessageAsync(resolvedParts, false);
 }
 
+/**
+ * A tool that throws must cost one call, not the whole turn: the model gets an
+ * error it can react to instead of the bridge ending the turn as failed.
+ */
+async function runToolSafely(
+  name: string,
+  input: Record<string, unknown>,
+  ctx: ToolRunContext,
+): Promise<ToolExecutionOutcome> {
+  try {
+    return await executeToolCall(name, input, ctx);
+  } catch (error) {
+    const message = describeError(error);
+    logWarn(`tool ${name} threw: ${message}`);
+    return {
+      output: `Tool "${name}" failed: ${message}`,
+      isError: true,
+      readOnly: isReadOnlyToolName(name),
+      uiItem: { type: "tool", tool: name, args: input, error: message },
+    };
+  }
+}
+
 export async function runAgentTurn(args: {
   session: LiveThreadSession;
   input: PromptInput[];
@@ -615,9 +640,14 @@ export async function runAgentTurn(args: {
       // The gateway stream is stateless, so the whole retained history rides
       // every step; bound it before sending rather than after it is too late.
       // Pick the paying account first: over the budget, condensing the oldest
-      // turns costs one completion on that key.
-      const selection = accountStore.selectCandidates(pool.accounts, strategy, Date.now(), {
+      // turns costs one completion on that key. A short cooldown (a dropped
+      // stream costs five seconds) is waited out rather than failed.
+      const selection = await selectCandidatesWithWait({
+        accountStore,
+        accounts: pool.accounts,
+        strategy,
         modelMinimumPlan: modelInfo.minimumPlan,
+        signal: abortController.signal,
       });
       if (selection.candidates.length === 0) {
         if (selection.allCoolingDown) {
@@ -960,13 +990,25 @@ export async function runAgentTurn(args: {
         ]);
       }
 
-      if (pendingCalls.length === 0) {
+      // A steer that arrived while the last step was streaming still has to be
+      // answered in this turn: ending here left it queued and the sender with an
+      // accepted input and no reply.
+      if (pendingCalls.length === 0 && session.queuedSteers.length === 0) {
         emitTurnEnd("completed");
         return;
       }
 
+      const usedToolItemIds = new Map<string, number>();
       const runOneCall = async (call: { callId: string; name: string; input: Record<string, unknown> }) => {
-        const itemId = `tool_${call.callId}`;
+        // BB keys items by provider id, so two calls that arrive without an id
+        // (or with a repeated one) must not collapse into a single item.
+        let itemId = `tool_${call.callId}`;
+        if (usedToolItemIds.has(itemId)) {
+          usedToolItemIds.set(itemId, usedToolItemIds.get(itemId)! + 1);
+          itemId = `${itemId}#${usedToolItemIds.get(itemId)}`;
+        } else {
+          usedToolItemIds.set(itemId, 0);
+        }
         const initialItem =
           call.name === "bash"
             ? ({
@@ -1079,7 +1121,7 @@ export async function runAgentTurn(args: {
             : {}),
         };
 
-        const outcome = await executeToolCall(call.name, call.input, toolCtx);
+        const outcome = await runToolSafely(call.name, call.input, toolCtx);
 
         emit(session.threadId, [
           {

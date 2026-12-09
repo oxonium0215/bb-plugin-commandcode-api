@@ -316,6 +316,25 @@ export class AccountStateStore {
     return { candidates: [], allCoolingDown: true };
   }
 
+  /**
+   * Milliseconds until the soonest cooling account frees up, or null when none
+   * are cooling down. Used to ride out a short cooldown instead of failing the
+   * turn on a five-second stream hiccup.
+   */
+  msUntilNextAvailable(accounts: readonly AccountCandidate[], now = Date.now()): number | null {
+    this.reloadIfChanged();
+    let soonest: number | null = null;
+    for (const account of accounts) {
+      if (!account.enabled || account.apiKey.trim().length === 0) continue;
+      const until = this.state.entries[account.fingerprint]?.cooldownUntil ?? 0;
+      if (until > now) {
+        const wait = until - now;
+        if (soonest === null || wait < soonest) soonest = wait;
+      }
+    }
+    return soonest;
+  }
+
   markSuccess(fingerprint: string, now = Date.now()): void {
     this.reloadIfChanged();
     const entry = this.getOrCreateEntry(fingerprint);
@@ -461,4 +480,70 @@ export async function ensureAccountPlans(args: {
   }
 
   return results;
+}
+
+/** Waits at most this long for a cooling account to free up before giving up. */
+export const ACCOUNT_WAIT_BUDGET_MS = 20_000;
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolvePromise) => {
+    if (signal?.aborted) {
+      resolvePromise();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolvePromise();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Selects accounts, riding out a short cooldown instead of failing the turn.
+ *
+ * A disconnection costs five seconds of cooldown; surfacing that as
+ * "all accounts cooling down" made a momentary blip look like the account pool
+ * being exhausted. Only waits when the soonest release fits in the budget, so a
+ * long rate-limit window still fails fast.
+ */
+export async function selectCandidatesWithWait(args: {
+  accountStore: AccountStateStore;
+  accounts: readonly AccountCandidate[];
+  strategy: AccountStrategy;
+  modelMinimumPlan?: string | null;
+  signal?: AbortSignal;
+  waitBudgetMs?: number;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}): Promise<{ candidates: AccountCandidate[]; allCoolingDown: boolean; waitedMs: number }> {
+  const budget = args.waitBudgetMs ?? ACCOUNT_WAIT_BUDGET_MS;
+  const now = args.now ?? (() => Date.now());
+  const sleep = args.sleep ?? defaultSleep;
+  const select = () =>
+    args.accountStore.selectCandidates(args.accounts, args.strategy, now(), {
+      modelMinimumPlan: args.modelMinimumPlan,
+    });
+
+  let selection = select();
+  let waitedMs = 0;
+  while (
+    selection.candidates.length === 0 &&
+    selection.allCoolingDown &&
+    waitedMs < budget &&
+    !args.signal?.aborted
+  ) {
+    const remaining = args.accountStore.msUntilNextAvailable(args.accounts, now());
+    if (remaining === null || remaining > budget - waitedMs) break;
+    const pause = Math.max(50, remaining + 25);
+    await sleep(pause, args.signal);
+    waitedMs += pause;
+    if (args.signal?.aborted) break;
+    selection = select();
+  }
+  return { ...selection, waitedMs };
 }

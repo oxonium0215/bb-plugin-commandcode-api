@@ -1,0 +1,235 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { runAgentTurn, type LiveThreadSession } from "../src/agent.js";
+import { AccountStateStore } from "../src/account-state.js";
+import { ThreadSessionStore } from "../src/session-store.js";
+
+function makeTempDir(): string {
+  return mkdtempSync(join(tmpdir(), "ccapi-turn-"));
+}
+
+function makeSession(dir: string, baseURL: string, threadId: string): LiveThreadSession {
+  return {
+    threadId,
+    providerThreadId: `ccapi_${threadId}`,
+    cwd: dir,
+    options: {
+      model: "deepseek/deepseek-v4.1-flash",
+      reasoningLevel: "low",
+      permissionMode: "auto",
+      approvalReviewer: "automatic",
+      permissionEscalation: "deny",
+      permissionScope: "workspace",
+      envVars: {
+        COMMANDCODE_ACCOUNTS: JSON.stringify([{ id: "a1", label: "Only", apiKey: "key_only", enabled: true }]),
+      },
+      providerOptions: { baseURL, http1: true, includeLocalAuth: false },
+    },
+    dynamicTools: [],
+    disallowedTools: new Set(),
+    messages: [],
+    totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+    activeAbort: null,
+    running: false,
+    queuedSteers: [],
+    discarded: false,
+  };
+}
+
+function writeTextStep(res: ServerResponse, text: string): void {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.write(JSON.stringify({ type: "text-start" }) + "\n");
+  res.write(JSON.stringify({ type: "text-delta", text }) + "\n");
+  res.write(JSON.stringify({ type: "text-end" }) + "\n");
+  res.write(JSON.stringify({ type: "finish", finishReason: "stop" }) + "\n");
+  res.end();
+}
+
+function listen(server: ReturnType<typeof createServer>): Promise<string> {
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address() as { port: number };
+      resolve(`http://127.0.0.1:${addr.port}`);
+    });
+  });
+}
+
+describe("steer during a turn", () => {
+  it("answers a steer that lands while the last step is streaming", async () => {
+    const dir = makeTempDir();
+    const bodies: string[] = [];
+    let session: LiveThreadSession | undefined;
+
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.startsWith("/provider/v1/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
+      if (req.url !== "/alpha/generate") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      let raw = "";
+      req.on("data", (c: Buffer) => {
+        raw += c.toString("utf8");
+      });
+      req.on("end", () => {
+        bodies.push(raw);
+        if (bodies.length === 1) {
+          // Behave like BB: the steer arrives while step 1 is still streaming.
+          session?.queuedSteers.push([{ type: "text", text: "also rename the module", mentions: [] }]);
+          writeTextStep(res, "first step done");
+          return;
+        }
+        writeTextStep(res, "steer handled");
+      });
+    });
+    const baseURL = await listen(server);
+
+    try {
+      session = makeSession(dir, baseURL, "thr_steer");
+      const deltas: Array<{ kind?: string; status?: string }> = [];
+      await runAgentTurn({
+        session,
+        input: [{ type: "text", text: "start the task", mentions: [] }],
+        options: session.options,
+        store: new ThreadSessionStore(dir),
+        toolCallTracker: {
+          forwardToolCall: async () => ({ content: "", isError: false }),
+          handleToolCallResponse: () => false,
+          resolvePendingToolCalls: () => {},
+        },
+        emit: (_tid, d) => deltas.push(...(d as Array<{ kind?: string; status?: string }>)),
+        accountStore: new AccountStateStore(join(dir, "account-state.json")),
+      });
+
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]).toContain("also rename the module");
+      const boundaries = deltas.filter((d) => d.kind === "turn.boundary");
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0]?.status).toBe("completed");
+      expect(session.queuedSteers).toHaveLength(0);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("ends the turn when no steer is waiting", async () => {
+    const dir = makeTempDir();
+    const bodies: string[] = [];
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.startsWith("/provider/v1/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
+      if (req.url !== "/alpha/generate") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        bodies.push("seen");
+        writeTextStep(res, "done");
+      });
+    });
+    const baseURL = await listen(server);
+
+    try {
+      const session = makeSession(dir, baseURL, "thr_no_steer");
+      await runAgentTurn({
+        session,
+        input: [{ type: "text", text: "hello", mentions: [] }],
+        options: session.options,
+        store: new ThreadSessionStore(dir),
+        toolCallTracker: {
+          forwardToolCall: async () => ({ content: "", isError: false }),
+          handleToolCallResponse: () => false,
+          resolvePendingToolCalls: () => {},
+        },
+        emit: () => {},
+        accountStore: new AccountStateStore(join(dir, "account-state.json")),
+      });
+      expect(bodies).toHaveLength(1);
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("a tool that throws", () => {
+  it("costs one call, not the whole turn", async () => {
+    const dir = makeTempDir();
+    let calls = 0;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.startsWith("/provider/v1/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
+      if (req.url !== "/alpha/generate") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        calls += 1;
+        if (calls === 1) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            JSON.stringify({
+              type: "tool-call",
+              toolCallId: "call_boom",
+              toolName: "boom",
+              input: { note: "explode" },
+            }) + "\n",
+          );
+          res.write(JSON.stringify({ type: "finish", finishReason: "tool-calls" }) + "\n");
+          res.end();
+          return;
+        }
+        writeTextStep(res, "recovered");
+      });
+    });
+    const baseURL = await listen(server);
+
+    try {
+      const session = makeSession(dir, baseURL, "thr_boom");
+      session.dynamicTools = [{ name: "boom", description: "Always explodes", inputSchema: { type: "object" } }];
+      const deltas: Array<Record<string, unknown>> = [];
+      await runAgentTurn({
+        session,
+        input: [{ type: "text", text: "use boom", mentions: [] }],
+        options: session.options,
+        store: new ThreadSessionStore(dir),
+        toolCallTracker: {
+          forwardToolCall: async () => {
+            throw new Error("boom exploded");
+          },
+          handleToolCallResponse: () => false,
+          resolvePendingToolCalls: () => {},
+        },
+        emit: (_tid, d) => deltas.push(...(d as Array<Record<string, unknown>>)),
+        accountStore: new AccountStateStore(join(dir, "account-state.json")),
+      });
+
+      expect(calls).toBe(2);
+      const closes = deltas.filter((d) => d.kind === "item.close");
+      const failed = closes.find((d) => d.status === "failed");
+      expect(failed).toBeDefined();
+      expect(String(failed?.resultText)).toContain("boom exploded");
+      const boundaries = deltas.filter((d) => d.kind === "turn.boundary");
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0]?.status).toBe("completed");
+    } finally {
+      server.close();
+    }
+  });
+});

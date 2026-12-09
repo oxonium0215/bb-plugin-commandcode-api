@@ -5,6 +5,7 @@ import type {
   AccountStateStore,
   AccountStrategy,
 } from "./account-state.js";
+import { selectCandidatesWithWait } from "./account-state.js";
 import {
   GatewayError,
   isAccountSwitchableCategory,
@@ -36,12 +37,13 @@ export async function describeImageWithVisionModel(args: {
   strategy: AccountStrategy;
   signal?: AbortSignal;
 }): Promise<string> {
-  const selection = args.accountStore.selectCandidates(
-    args.accounts,
-    args.strategy,
-    Date.now(),
-    { modelMinimumPlan: args.visionModel.minimumPlan },
-  );
+  const selection = await selectCandidatesWithWait({
+    accountStore: args.accountStore,
+    accounts: args.accounts,
+    strategy: args.strategy,
+    modelMinimumPlan: args.visionModel.minimumPlan,
+    signal: args.signal,
+  });
   const { candidates } = selection;
   if (candidates.length === 0) {
     throw new Error(
