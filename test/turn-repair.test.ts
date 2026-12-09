@@ -23,80 +23,99 @@ function toolResultIds(messages: readonly GatewayMessage[]): string[] {
   );
 }
 
+/** Stands in for the gateway: model discovery plus whatever the test streams. */
+async function startStubGateway(
+  reply: (res: ServerResponse) => void,
+): Promise<{ baseURL: string; close: () => void }> {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    if (req.url?.startsWith("/provider/v1/models")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [] }));
+      return;
+    }
+    if (req.url !== "/alpha/generate") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    req.resume();
+    req.on("end", () => reply(res));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return { baseURL: `http://127.0.0.1:${port}`, close: () => server.close() };
+}
+
+function makeSession(dir: string, baseURL: string, threadId: string): LiveThreadSession {
+  return {
+    threadId,
+    providerThreadId: `ccapi_${threadId}`,
+    cwd: dir,
+    options: {
+      model: "deepseek/deepseek-v4.1-flash",
+      reasoningLevel: "low",
+      permissionMode: "auto",
+      approvalReviewer: "automatic",
+      permissionEscalation: "deny",
+      permissionScope: "workspace",
+      envVars: {
+        COMMANDCODE_ACCOUNTS: JSON.stringify([
+          { id: "a1", label: "First", apiKey: "key_first", enabled: true },
+        ]),
+      },
+      providerOptions: { baseURL, http1: true, includeLocalAuth: false },
+    },
+    dynamicTools: [],
+    disallowedTools: new Set(),
+    messages: [],
+    totalUsage: {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 0,
+    },
+    activeAbort: null,
+    running: false,
+    queuedSteers: [],
+    discarded: false,
+  };
+}
+
+const toolCallTracker = {
+  forwardToolCall: async () => ({ content: "", isError: false }),
+  handleToolCallResponse: () => false,
+  resolvePendingToolCalls: () => {},
+};
+
 describe("runAgentTurn aborted while a tool batch is running", () => {
   it("answers the calls that never ran so the stored history is not dangling", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ccapi-turn-repair-"));
-    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-      if (req.url?.startsWith("/provider/v1/models")) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ data: [] }));
-        return;
-      }
-      if (req.url !== "/alpha/generate") {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      req.resume();
-      req.on("end", () => {
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(`${JSON.stringify({ type: "text-start" })}\n`);
-        res.write(`${JSON.stringify({ type: "text-delta", text: "writing your files" })}\n`);
-        res.write(`${JSON.stringify({ type: "text-end" })}\n`);
-        res.write(
-          `${JSON.stringify({
-            type: "tool-call",
-            toolCallId: "call_first",
-            toolName: "write_file",
-            input: { path: "first.txt", content: "first" },
-          })}\n`,
-        );
-        res.write(
-          `${JSON.stringify({
-            type: "tool-call",
-            toolCallId: "call_second",
-            toolName: "write_file",
-            input: { path: "second.txt", content: "second" },
-          })}\n`,
-        );
-        res.write(`${JSON.stringify({ type: "finish", finishReason: "tool-calls" })}\n`);
-        res.end();
-      });
+    const gateway = await startStubGateway((res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`${JSON.stringify({ type: "text-start" })}\n`);
+      res.write(`${JSON.stringify({ type: "text-delta", text: "writing your files" })}\n`);
+      res.write(`${JSON.stringify({ type: "text-end" })}\n`);
+      res.write(
+        `${JSON.stringify({
+          type: "tool-call",
+          toolCallId: "call_first",
+          toolName: "write_file",
+          input: { path: "first.txt", content: "first" },
+        })}\n`,
+      );
+      res.write(
+        `${JSON.stringify({
+          type: "tool-call",
+          toolCallId: "call_second",
+          toolName: "write_file",
+          input: { path: "second.txt", content: "second" },
+        })}\n`,
+      );
+      res.write(`${JSON.stringify({ type: "finish", finishReason: "tool-calls" })}\n`);
+      res.end();
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as AddressInfo).port;
-
-    const session: LiveThreadSession = {
-      threadId: "thr_turn_repair",
-      providerThreadId: "ccapi_turn_repair",
-      cwd: dir,
-      options: {
-        model: "deepseek/deepseek-v4.1-flash",
-        reasoningLevel: "low",
-        permissionMode: "auto",
-        approvalReviewer: "automatic",
-        permissionEscalation: "deny",
-        permissionScope: "workspace",
-        envVars: {
-          COMMANDCODE_ACCOUNTS: JSON.stringify([{ id: "a1", label: "First", apiKey: "key_first", enabled: true }]),
-        },
-        providerOptions: { baseURL: `http://127.0.0.1:${port}`, http1: true, includeLocalAuth: false },
-      },
-      dynamicTools: [],
-      disallowedTools: new Set(),
-      messages: [],
-      totalUsage: {
-        inputTokens: 0,
-        cachedInputTokens: 0,
-        outputTokens: 0,
-        reasoningOutputTokens: 0,
-        totalTokens: 0,
-      },
-      activeAbort: null,
-      running: false,
-      queuedSteers: [],
-      discarded: false,
-    };
+    const session = makeSession(dir, gateway.baseURL, "thr_turn_repair");
 
     const boundary: string[] = [];
     try {
@@ -105,11 +124,7 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
         input: [{ type: "text", text: "write two files", mentions: [] }],
         options: session.options,
         store: new ThreadSessionStore(dir),
-        toolCallTracker: {
-          forwardToolCall: async () => ({ content: "", isError: false }),
-          handleToolCallResponse: () => false,
-          resolvePendingToolCalls: () => {},
-        },
+        toolCallTracker,
         emit: (_threadId, deltas) => {
           for (const delta of deltas as Array<{
             kind?: string;
@@ -138,11 +153,62 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
       expect(existsSync(join(dir, "second.txt"))).toBe(false);
 
       // The repair is persisted with the rest of the history, so a fork sees it.
-      const stored = new ThreadSessionStore(dir).load("ccapi_turn_repair");
+      const stored = new ThreadSessionStore(dir).load(session.providerThreadId);
       expect(stored?.messages).toEqual(session.messages);
     } finally {
-      server.close();
+      gateway.close();
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+describe("turn deltas", () => {
+  it("never carries providerTurnId, and keeps the checkpoint id on the boundary", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccapi-turn-deltas-"));
+    const gateway = await startStubGateway((res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`${JSON.stringify({ type: "text-start" })}\n`);
+      res.write(`${JSON.stringify({ type: "text-delta", text: "nothing to do" })}\n`);
+      res.write(`${JSON.stringify({ type: "text-end" })}\n`);
+      res.write(`${JSON.stringify({ type: "finish", finishReason: "stop" })}\n`);
+      res.end();
+    });
+    const session = makeSession(dir, gateway.baseURL, "thr_turn_deltas");
+    // A BB-started turn: the id exists, but it must stay off the wire. A
+    // turn.open that carries it makes BB's delta translator return early, so
+    // currentTurnId is never assigned, the turn's items are dropped and
+    // turn/input/accepted is never emitted.
+    session.activeTurnClientRequestId = "turn_client_9f3";
+
+    const deltas: Array<Record<string, unknown>> = [];
+    try {
+      await runAgentTurn({
+        session,
+        input: [{ type: "text", text: "hello", mentions: [] }],
+        options: session.options,
+        store: new ThreadSessionStore(dir),
+        toolCallTracker,
+        emit: (_threadId, emitted) => {
+          deltas.push(...(emitted as Array<Record<string, unknown>>));
+        },
+        accountStore: new AccountStateStore(join(dir, "account-state.json")),
+      });
+
+      expect(deltas.length).toBeGreaterThan(0);
+      const tagged = deltas.filter((delta) => "providerTurnId" in delta);
+      expect(
+        tagged,
+        "a turn delta carries providerTurnId: BB then skips assigning currentTurnId, drops the turn's items and never emits turn/input/accepted",
+      ).toEqual([]);
+      expect(deltas.filter((delta) => delta.kind === "turn.open")).toEqual([{ kind: "turn.open" }]);
+
+      const boundary = deltas.find((delta) => delta.kind === "turn.boundary");
+      expect(boundary).toMatchObject({ status: "completed" });
+      expect(boundary?.providerCheckpointId).toBeTypeOf("string");
+      expect(boundary?.providerCheckpointId as string).toMatch(/^ccapi:.*:\d+$/);
+    } finally {
+      gateway.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

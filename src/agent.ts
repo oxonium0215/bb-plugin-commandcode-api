@@ -143,7 +143,7 @@ export interface LiveThreadSession {
   discarded: boolean;
   /** Bridge request id of the in-flight turn, so a cancel can target it. */
   activeTurnRequestId?: string | number | null;
-  /** BB's own id for the in-flight turn, echoed back as `providerTurnId`. */
+  /** BB's own id for the in-flight turn; `turn/steer` checks it still matches. */
   activeTurnClientRequestId?: string | null;
 }
 
@@ -462,14 +462,14 @@ export async function runAgentTurn(args: {
 
   const turnStats = { steps: 0, start: { ...session.totalUsage } };
 
-  /**
-   * BB's turn id, when this turn was started by BB rather than restored, so a
-   * delta can be tied back to the turn that produced it.
-   */
-  const providerTurnIdDelta = (): { providerTurnId?: string } => {
-    const id = session.activeTurnClientRequestId;
-    return typeof id === "string" && id.length > 0 ? { providerTurnId: id } : {};
-  };
+  // Deliberately absent from every delta: BB's delta translator treats a
+  // `turn.open` that carries `providerTurnId` as the start of a turn it does
+  // not have to track — it emits `turn/started` and returns without assigning
+  // its current turn id or draining the accepted-input queue. The items that
+  // follow then resolve their scope from that missing id and are dropped, and
+  // `turn/input/accepted` is never emitted, which leaves BB unable to resolve
+  // the request to a turn (message editing refused). So the id stays on the
+  // session for `turn/steer` validation in host.ts and never rides a delta.
 
   const emitTurnEnd = (status: "completed" | "failed" | "interrupted", errorMsg?: string) => {
     logTurnSummary(session, status, turnStats.start, turnStats.steps);
@@ -480,7 +480,6 @@ export async function runAgentTurn(args: {
         status,
         claimIfIdle: true,
         ...(errorMsg ? { error: { message: errorMsg } } : {}),
-        ...providerTurnIdDelta(),
         // Read here, not at turn start: the count has to match the history the
         // turn actually left behind, because that is what a fork slices.
         providerCheckpointId: buildProviderCheckpointId(
@@ -495,7 +494,7 @@ export async function runAgentTurn(args: {
     const msg =
       "No active Command Code API key found. Add keys in Settings -> Plugins -> Command Code API or run `cmd login`.";
     emit(session.threadId, [
-      { kind: "turn.open", ...providerTurnIdDelta() },
+      { kind: "turn.open" },
       {
         kind: "provider.error",
         category: "unauthorized",
@@ -539,7 +538,7 @@ export async function runAgentTurn(args: {
     const readFileVisionModel = configuredVisionModel;
 
     emit(session.threadId, [
-      { kind: "turn.open", ...providerTurnIdDelta() },
+      { kind: "turn.open" },
       { kind: "turn.mainRun", state: "running" },
     ]);
 
