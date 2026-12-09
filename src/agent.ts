@@ -55,11 +55,37 @@ const BASE_SYSTEM_PROMPT = [
   "Use the provided tools (read_file, write_file, edit_file, grep, glob, bash) to inspect codebases and implement verified changes.",
   "Prefer grep/glob and ranged read_file slices over reading huge files completely.",
   "Use edit_file with multiple hunks when updating several blocks in one file.",
+  "Before you say a change is done, run the check that would catch it being wrong (tests, build, type check, or the program itself) and read the result.",
+  "When no check exists or it cannot run, say which part is unverified instead of implying it works.",
   "Only report file paths, symbols, behaviors, and test outputs directly observed from tool results.",
 ].join("\n");
 
-export interface LiveThreadSession {
-  threadId: string;
+/**
+ * One line per turn with the numbers the harness benchmarks score: how many
+ * model steps it took and how many tokens they cost. Nothing here is
+ * user-visible; it exists so runs can be compared instead of guessed at.
+ */
+function logTurnSummary(
+  session: LiveThreadSession,
+  status: string,
+  start: StoredThreadState["totalUsage"],
+  steps: number,
+): void {
+  const usage = session.totalUsage;
+  logWarn(
+    [
+      "turn-summary",
+      `thread=${session.threadId}`,
+      `status=${status}`,
+      `steps=${steps}`,
+      `input=${usage.inputTokens - start.inputTokens}`,
+      `cached=${usage.cachedInputTokens - start.cachedInputTokens}`,
+      `output=${usage.outputTokens - start.outputTokens}`,
+      `reasoning=${usage.reasoningOutputTokens - start.reasoningOutputTokens}`,
+    ].join(" "),
+  );
+}
+export interface LiveThreadSession {  threadId: string;
   providerThreadId: string;
   cwd: string;
   options: BridgeExecutionOptions;
@@ -310,7 +336,10 @@ export async function runAgentTurn(args: {
     includeLocalAuth,
   });
 
+  const turnStats = { steps: 0, start: { ...session.totalUsage } };
+
   const emitTurnEnd = (status: "completed" | "failed" | "interrupted", errorMsg?: string) => {
+    logTurnSummary(session, status, turnStats.start, turnStats.steps);
     emit(session.threadId, [
       { kind: "turn.mainRun", state: "idle" },
       {
@@ -386,6 +415,7 @@ export async function runAgentTurn(args: {
         return;
       }
       stepCount += 1;
+      turnStats.steps = stepCount;
 
       while (session.queuedSteers.length > 0) {
         const steered = session.queuedSteers.shift()!;
