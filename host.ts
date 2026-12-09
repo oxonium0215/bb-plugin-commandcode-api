@@ -140,7 +140,7 @@ const APPROVAL_TIMEOUT_MS = 10 * 60_000;
 /** Session-scoped write grants BB handed out for a thread. */
 const approvalGrants = new SessionGrantStore();
 
-const pendingApprovals = new Map<string, (result: unknown) => void>();
+const pendingApprovals = new Map<string, (result: unknown, error: unknown) => void>();
 let approvalRequestSeq = 0;
 
 /**
@@ -191,10 +191,17 @@ function requestApprovalFromBb(args: {
       resolve({ decision: "deny", writeRoots: [] });
     }, APPROVAL_TIMEOUT_MS);
     timer.unref?.();
-    pendingApprovals.set(id, (result) => {
+    pendingApprovals.set(id, (result, error) => {
       clearTimeout(timer);
       pendingApprovals.delete(id);
-      resolve(readApprovalResolution(result));
+      const answer = readApprovalResolution(result);
+      // Approvals are rare, and a silent `deny` is indistinguishable from a
+      // malformed request in the transcript, so the outcome is always logged.
+      logWarn(
+        `approval ${id} on ${args.threadId}: decision=${answer.decision}` +
+          (error === null || error === undefined ? "" : ` error=${describeError(error)}`),
+      );
+      resolve(answer);
     });
     io.send({
       jsonrpc: "2.0",
@@ -776,7 +783,7 @@ const handleLine = createBridgeLineHandler({
     if (resp) {
       const settle = pendingApprovals.get(String(resp.id));
       if (settle !== undefined) {
-        settle("result" in resp ? resp.result : null);
+        settle("result" in resp ? resp.result : null, "error" in resp ? resp.error : null);
         return;
       }
     }
