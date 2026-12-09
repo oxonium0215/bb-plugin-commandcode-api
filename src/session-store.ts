@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GatewayMessage } from "./gateway.js";
 import { describeError, logWarn } from "./log.js";
@@ -22,6 +22,9 @@ export interface StoredThreadState {
 function safeFileId(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, "_");
 }
+
+/** Sessions untouched for this long are orphans, not history worth keeping. */
+const DEFAULT_PRUNE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 
 /**
  * A stored thread is only restorable if it actually holds a conversation. A
@@ -94,6 +97,42 @@ export class ThreadSessionStore {
       }
       throw error;
     }
+  }
+
+  /**
+   * Drop session files nothing has touched in months. Archived threads are
+   * removed outright elsewhere, so what is left here are orphans from crashes
+   * and environment churn; they would otherwise accumulate forever.
+   *
+   * The mtime is floored before comparing because it carries sub-millisecond
+   * precision, so a file written during this very call could otherwise age a
+   * negative amount and survive a zero age limit.
+   */
+  pruneSessions(options: { maxAgeMs?: number; now?: number } = {}): number {
+    const maxAgeMs = options.maxAgeMs ?? DEFAULT_PRUNE_MAX_AGE_MS;
+    const now = options.now ?? Date.now();
+    let entries: string[];
+    try {
+      entries = readdirSync(this.dir);
+    } catch {
+      return 0;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue;
+      const file = join(this.dir, entry);
+      try {
+        const stat = statSync(file);
+        if (!stat.isFile()) continue;
+        const ageMs = now - Math.floor(stat.mtimeMs);
+        if (ageMs < maxAgeMs) continue;
+        rmSync(file, { force: true });
+        removed += 1;
+      } catch {
+        // Unreadable or already gone: nothing to prune.
+      }
+    }
+    return removed;
   }
 
   /**
