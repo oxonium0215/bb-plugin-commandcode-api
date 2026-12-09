@@ -3,6 +3,7 @@ import {
   DEFAULT_BASE_URL,
   FALLBACK_MODELS,
   GATEWAY_EFFORTS,
+  SERVER_FALLBACK_MODELS,
   TEXT_ONLY_MODELS,
   type GatewayEffort,
 } from "./constants.js";
@@ -370,6 +371,55 @@ export function toAvailableModels(models: readonly DiscoveredModel[]): Available
       description: effort,
     })),
   }));
+}
+
+/** The picker entry for a selected model the catalog no longer lists. */
+function fallbackAvailableModel(id: string): AvailableModel {
+  const known = SERVER_FALLBACK_MODELS.find((m) => m.id === id);
+  if (known) {
+    return {
+      id: known.id,
+      model: known.id,
+      displayName: known.displayName,
+      description: known.description,
+      isDefault: known.isDefault,
+      defaultReasoningEffort: known.defaultReasoningEffort,
+      reasoningDiscovery: "known",
+      supportedReasoningEfforts: known.supportedReasoningEfforts.map((effort) => ({
+        reasoningEffort: effort.reasoningEffort,
+        ...(effort.label ? { label: effort.label } : {}),
+        description: effort.description,
+      })),
+    };
+  }
+  return {
+    id,
+    model: id,
+    displayName: formatDisplayName(id),
+    description: "Selected model (not in the Command Code catalog)",
+    isDefault: false,
+    defaultReasoningEffort: "high",
+    reasoningDiscovery: "known",
+    supportedReasoningEfforts: ["low", "medium", "high"].map((effort) => ({
+      reasoningEffort: effort,
+      label: effort,
+      description: effort,
+    })),
+  };
+}
+
+/**
+ * Keep the model a thread was created with selectable. Plan filtering or a
+ * renamed catalog can hide it, which would leave the picker with nothing to
+ * show; the entry goes to the front, once, and no catalog entry is dropped.
+ */
+export function withSelectedModel(
+  models: readonly AvailableModel[],
+  selectedModel: string | undefined,
+): AvailableModel[] {
+  const id = selectedModel?.trim();
+  if (!id || models.some((m) => m.id === id)) return [...models];
+  return [fallbackAvailableModel(id), ...models];
 }
 
 export async function resolveModelInfo(
