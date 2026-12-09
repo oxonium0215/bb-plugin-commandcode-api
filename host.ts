@@ -48,6 +48,8 @@ import { listAccessibleModels, toAvailableModels } from "./src/models.js";
 import { detectAccountPlan, formatUsageResult, isPlanCacheFresh } from "./src/plan.js";
 import { isStoredThreadRestorable, ThreadSessionStore } from "./src/session-store.js";
 import { hostRpcContract } from "./src/shared-contract.js";
+import { skillRegistry } from "./src/skills.js";
+import { handleBridgeNotification } from "./src/notifications.js";
 
 const requestEnvelopeSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -55,6 +57,50 @@ const requestEnvelopeSchema = z.object({
   method: z.string(),
   params: z.unknown().optional(),
 });
+
+const notificationEnvelopeSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+
+/**
+ * BB's inbound notifications: a turn-wide cancel and a session replacement.
+ * Both used to be dropped on the floor, which left a stopped turn running and
+ * kept history that BB had already discarded.
+ */
+function handleInboundNotification(notification: { method: string; params?: unknown }) {
+  handleBridgeNotification(notification, {
+    cancelTurn(requestId) {
+      for (const session of liveSessions.values()) {
+        if (!session.running) continue;
+        if (requestId !== undefined && session.activeTurnRequestId !== requestId) continue;
+        session.activeAbort?.abort();
+        toolCallTracker.resolvePendingToolCalls(session, "Turn cancelled");
+        return true;
+      }
+      return false;
+    },
+    sessionReplaced(info) {
+      const session = [...liveSessions.values()].find(
+        (candidate) =>
+          (info.threadId !== undefined && candidate.threadId === info.threadId) ||
+          (info.providerThreadId !== undefined &&
+            info.providerThreadId !== null &&
+            candidate.providerThreadId === info.providerThreadId),
+      );
+      if (!session || !info.contextLost) return;
+      session.messages = [];
+      getStore().remove(session.providerThreadId);
+      logWarn(
+        `BB replaced session ${session.providerThreadId} (${info.reason ?? "no reason"}); history dropped`,
+      );
+    },
+    log(message) {
+      logWarn(message);
+    },
+  });
+}
 
 const io = createBridgeIo<JsonRpcMessage>();
 const sendNotification = (method: string, params: unknown) => {
@@ -187,7 +233,7 @@ async function handleRequest(request: { id: string | number; method: string; par
           approvalEnforcedBy: "runtime",
           grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
           steerMode: "queue",
-          skills: { configure: false },
+          skills: { configure: true },
           commands: { list: false },
         },
       });
@@ -313,6 +359,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         providerThreadId,
         cwd: p.cwd,
         options: p.options,
+        instructionMode: p.instructionMode,
         dynamicTools: [...(p.dynamicTools ?? [])],
         disallowedTools: new Set(p.disallowedTools ?? []),
         messages: [],
@@ -356,6 +403,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         providerThreadId: p.providerThreadId,
         cwd: p.cwd || stored.cwd || process.cwd(),
         options: p.options,
+        instructionMode: p.instructionMode,
         dynamicTools: [...(p.dynamicTools ?? [])],
         disallowedTools: new Set(p.disallowedTools ?? []),
         messages: [...stored.messages],
@@ -407,6 +455,7 @@ async function handleRequest(request: { id: string | number; method: string; par
         providerThreadId,
         cwd: p.cwd,
         options: p.options,
+        instructionMode: p.instructionMode,
         dynamicTools: [...(p.dynamicTools ?? [])],
         disallowedTools: new Set(p.disallowedTools ?? []),
         messages: clonedMessages,
@@ -442,6 +491,7 @@ async function handleRequest(request: { id: string | number; method: string; par
           providerThreadId: p.providerThreadId,
           cwd: stored?.cwd ?? process.cwd(),
           options: p.options,
+          instructionMode: "append",
           dynamicTools: [],
           disallowedTools: new Set(),
           messages: stored ? [...stored.messages] : [],
@@ -465,6 +515,7 @@ async function handleRequest(request: { id: string | number; method: string; par
       // `turn/start`s would otherwise both pass the guard and interleave their
       // messages on the same history.
       session.running = true;
+      session.activeTurnRequestId = request.id;
       emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
       io.sendResult(request.id, { threadId: p.threadId });
 
@@ -478,7 +529,10 @@ async function handleRequest(request: { id: string | number; method: string; par
         accountStore: getAccountStore(),
       })
         .catch((error) => logWarn(`turn failed on ${p.threadId}: ${describeError(error)}`))
-        .finally(() => runningTurns.delete(turn));
+        .finally(() => {
+          session.activeTurnRequestId = null;
+          runningTurns.delete(turn);
+        });
       runningTurns.add(turn);
       return;
     }
@@ -536,7 +590,8 @@ async function handleRequest(request: { id: string | number; method: string; par
     case BRIDGE_REQUEST_METHODS.skillsConfigure: {
       const parsed = skillsConfigureParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
-      io.sendResult(request.id, { ok: true });
+      skillRegistry.setRoots(parsed.data.roots ?? []);
+      io.sendResult(request.id, { ok: true, skills: skillRegistry.count() });
       return;
     }
 
@@ -556,7 +611,11 @@ const handleLine = createBridgeLineHandler({
       return;
     }
     const req = requestEnvelopeSchema.safeParse(parsed);
-    if (!req.success) return;
+    if (!req.success) {
+      const notification = notificationEnvelopeSchema.safeParse(parsed);
+      if (notification.success) handleInboundNotification(notification.data);
+      return;
+    }
     runBridgeRequest({
       request: req.data,
       handleRequest,

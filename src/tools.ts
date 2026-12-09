@@ -8,6 +8,7 @@ import type {
   PermissionMode,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { GatewayToolDef } from "./gateway.js";
+import { mcpManager } from "./mcp/manager.js";
 import { inferImageMimeType, isImageFilePath, MAX_VISION_IMAGE_BYTES } from "./vision.js";
 
 export type PendingToolCallTracker = ReturnType<typeof createPendingToolCallTracker>;
@@ -233,14 +234,56 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
   },
 ];
 
+const MCP_TOOL_DEFINITIONS: readonly GatewayToolDef[] = [
+  {
+    name: "mcp_list",
+    description:
+      "List the MCP servers this host has configured and the tools each one exposes, with their input schemas. Call this before mcp_call so you pass the right arguments.",
+    parameters: {
+      type: "object",
+      properties: {
+        server: {
+          type: "string",
+          description: "Only inspect this server (default: every configured server).",
+        },
+      },
+    },
+  },
+  {
+    name: "mcp_call",
+    description:
+      "Call a tool on a configured MCP server. Use mcp_list first to get the server name, tool name and argument schema. MCP tools run outside the workspace with your credentials, so a call can have side effects the workspace permission mode does not gate.",
+    parameters: {
+      type: "object",
+      properties: {
+        server: { type: "string", description: "MCP server name, as reported by mcp_list." },
+        tool: { type: "string", description: "Tool name on that server." },
+        arguments: {
+          type: "object",
+          description: "Arguments object matching the tool's input schema.",
+        },
+      },
+      required: ["server", "tool"],
+    },
+  },
+];
+
+function mcpToolDefinitions(disallowedTools: ReadonlySet<string>, projectDir?: string): GatewayToolDef[] {
+  if (!mcpManager.hasServers(projectDir)) return [];
+  return MCP_TOOL_DEFINITIONS.filter((tool) => !disallowedTools.has(tool.name));
+}
+
 export function buildToolDefinitions(
   dynamicTools: readonly DynamicTool[],
   disallowedTools: ReadonlySet<string>,
+  projectDir?: string,
 ): GatewayToolDef[] {
   const builtins = BUILTIN_TOOLS.filter((t) => !disallowedTools.has(t.name));
   const builtinNames = new Set(builtins.map((t) => t.name));
+  const mcpTools = mcpToolDefinitions(disallowedTools, projectDir);
+  const reservedNames = new Set([...builtinNames, ...mcpTools.map((t) => t.name)]);
   const extra: GatewayToolDef[] = dynamicTools
-    .filter((t) => !builtinNames.has(t.name) && !disallowedTools.has(t.name))
+    .filter((t) => !reservedNames.has(t.name) && !disallowedTools.has(t.name))
     .map((t) => ({
       name: t.name,
       description: t.description,
@@ -249,11 +292,11 @@ export function buildToolDefinitions(
           ? (t.inputSchema as Record<string, unknown>)
           : { type: "object", properties: {} },
     }));
-  return [...builtins, ...extra];
+  return [...builtins, ...mcpTools, ...extra];
 }
 
 export function isReadOnlyToolName(name: string): boolean {
-  return name === "read_file" || name === "grep" || name === "glob";
+  return name === "read_file" || name === "grep" || name === "glob" || name === "mcp_list";
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -747,6 +790,141 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   };
 }
 
+function renderMcpSchema(schema: Record<string, unknown>, maxChars: number): string {
+  let text: string;
+  try {
+    text = JSON.stringify(schema);
+  } catch {
+    text = "{}";
+  }
+  return truncateText(text, maxChars);
+}
+
+/** Collapse whitespace and clip, so a server blurb stays on one line. */
+function oneLine(text: string | undefined, maxChars: number): string {
+  if (!text) return "";
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > maxChars ? `${flat.slice(0, maxChars)}…` : flat;
+}
+
+/**
+ * Tool catalogues range from 5 entries to a few hundred, so the detail per
+ * tool shrinks as the catalogue grows instead of blowing the output budget.
+ */
+function mcpListTier(toolCount: number): { description: number; schema: number; limit: number } {
+  if (toolCount > 40) return { description: 120, schema: 0, limit: 60 };
+  if (toolCount > 12) return { description: 160, schema: 600, limit: 120 };
+  return { description: 400, schema: 2_000, limit: 200 };
+}
+
+async function execMcpList(
+  args: Record<string, unknown>,
+  ctx: ToolRunContext,
+): Promise<ToolExecutionOutcome> {
+  const t0 = Date.now();
+  const only = asString(args.server);
+  const loaded = mcpManager.load(ctx.cwd);
+  const specs = new Map(loaded.servers.map((server) => [server.name, server]));
+  const names = only ? [only] : loaded.servers.map((server) => server.name);
+  const lines: string[] = [];
+
+  if (loaded.sources.length > 0) lines.push(`Hub files: ${loaded.sources.join(", ")}`);
+  if (names.length === 0) {
+    const skipped = loaded.skipped.map((server) => `${server.name} (${server.reason})`).join(", ");
+    return {
+      output: skipped
+        ? `No usable MCP servers. Skipped: ${skipped}`
+        : "No MCP servers are configured. Add one to ~/.bb/mcp.json or <project>/.bb/mcp.json.",
+      isError: true,
+      readOnly: true,
+      uiItem: { type: "tool", tool: "mcp_list", args, error: "no servers" },
+    };
+  }
+
+  let failures = 0;
+  for (const name of names) {
+    const result = await mcpManager.listTools(name, ctx.cwd);
+    if (result.error) {
+      failures += 1;
+      lines.push(`\n${name}: ERROR ${result.error}`);
+      continue;
+    }
+
+    // Description sources, best first: hub file blurb, server instructions, nothing.
+    const blurb = oneLine(specs.get(name)?.description ?? result.serverInfo?.instructions, 200);
+    const version = result.serverInfo?.version ? ` v${result.serverInfo.version}` : "";
+    lines.push(`\n${name}${version} (${result.tools.length} tools)${blurb ? ` — ${blurb}` : ""}`);
+
+    const tier = mcpListTier(result.tools.length);
+    for (const tool of result.tools.slice(0, tier.limit)) {
+      const description = oneLine(tool.description, tier.description);
+      const marker = tool.readOnly === true ? " [read-only]" : tool.destructive === true ? " [destructive]" : "";
+      lines.push(`- ${tool.name}${marker}${description ? `: ${description}` : ""}`);
+      if (tier.schema > 0) lines.push(`  input: ${renderMcpSchema(tool.inputSchema, tier.schema)}`);
+    }
+    const hidden = result.tools.length - Math.min(result.tools.length, tier.limit);
+    if (hidden > 0) lines.push(`- (+${hidden} more tools)`);
+  }
+  if (loaded.skipped.length > 0) {
+    lines.push(`\nSkipped: ${loaded.skipped.map((server) => `${server.name} (${server.reason})`).join(", ")}`);
+  }
+
+  const output = truncateText(lines.join("\n").trim(), MAX_CMD_OUTPUT_CHARS);
+  return {
+    output,
+    isError: failures === names.length,
+    readOnly: true,
+    uiItem: {
+      type: "tool",
+      tool: "mcp_list",
+      args,
+      durationMs: Date.now() - t0,
+      result: output,
+    },
+  };
+}
+
+async function execMcpCall(
+  args: Record<string, unknown>,
+  ctx: ToolRunContext,
+): Promise<ToolExecutionOutcome> {
+  const server = asString(args.server);
+  const tool = asString(args.tool);
+  if (!server || !tool) {
+    return {
+      output: "Missing required parameter: server and tool",
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "tool", tool: "mcp_call", args, error: "missing parameter" },
+    };
+  }
+  const rawArgs = args.arguments ?? args.args ?? {};
+  const callArgs =
+    typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)
+      ? (rawArgs as Record<string, unknown>)
+      : {};
+
+  const t0 = Date.now();
+  const result = await mcpManager.callTool(server, tool, callArgs, ctx.cwd);
+  const durationMs = Date.now() - t0;
+  const output = truncateText(result.text === "" ? "(no output)" : result.text, MAX_CMD_OUTPUT_CHARS);
+  // Only trust an advertised annotation; a server that sends none stays unknown.
+  const readOnly = mcpManager.readOnlyHint(server, tool, ctx.cwd) === true;
+
+  return {
+    output,
+    isError: result.isError,
+    readOnly,
+    uiItem: {
+      type: "tool",
+      tool: "mcp_call",
+      args: { server, tool, arguments: callArgs },
+      durationMs,
+      ...(result.isError ? { error: output } : { result: output }),
+    },
+  };
+}
+
 export async function executeToolCall(
   name: string,
   args: Record<string, unknown>,
@@ -774,6 +952,10 @@ export async function executeToolCall(
       return execGlob(args, ctx);
     case "bash":
       return execBash(args, ctx);
+    case "mcp_list":
+      return execMcpList(args, ctx);
+    case "mcp_call":
+      return execMcpCall(args, ctx);
     default: {
       const dynamic = ctx.dynamicTools.find((d) => d.name === name);
       if (!dynamic) {

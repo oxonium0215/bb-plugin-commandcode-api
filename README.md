@@ -9,6 +9,9 @@
 - Checks `/v1/whoami`, `/v1/billing/subscriptions`, and `/v1/billing/credits` per key to show detected tiers along with `5h`, `weekly`, and `monthly` usage limits, and prefers compatible accounts for each model.
 - Uses the active chat model for images when set to `Same as text model`, or routes image inputs (including `read_file` on images) to a configured Vision model.
 - Runs `read_file`, `write_file`, multi-hunk `edit_file`, `rg`-backed `grep`, `glob`, and `bash` inside the host process, alongside BB `dynamicTools`, `thread/resume`, `thread/fork`, and `plan` mode.
+- Reaches the host's MCP servers without an ACP harness: `mcp_list` and `mcp_call` read the same `~/.bb/mcp.json` / `<project>/.bb/mcp.json` files MCP Hub writes, start a stdio server on demand (~50 ms for `agy-fast`), and hold it only while the agent keeps using it.
+- Uses the skills BB installs for the host: `skills/configure` hands over skill names, descriptions and roots, and the prompt lists them with the file to read, so skill bodies stay on disk until a request matches one.
+- Honours BB's `instructionMode`: `append` keeps this provider's base prompt and adds BB's instructions, `replace` lets BB's instructions stand in for the base.
 
 ## Screenshots
 
@@ -36,6 +39,63 @@ An ACP wrapper spawns `cmd -p` on every prompt, whereas `bb-plugin-commandcode-a
 | Token usage granularity | Context fill only | `4` counters (`input`, `cached`, `output`, `reasoning` tokens) |
 | Concurrent accounts and failover | `1` active credential per host | `N` GUI/env keys (`failover` / `round-robin`, auto-cooldowns, `5h`/`wk`/`mo` limits) |
 | External binaries required | `2` packages (`cmd` CLI + ACP adapter on `PATH`) | `0` external binaries required |
+| MCP access | Whole MCP catalog injected into every turn by the CLI | `2` generic tools; a server starts only when called (`~52 ms`) and is reaped after `120 s` idle |
+
+## MCP tools
+
+A thread on this provider gets two tools that proxy the MCP servers the host already configures:
+
+| Tool | Purpose |
+|---|---|
+| `mcp_list` | Lists configured servers with each tool's input schema. Optional `server` narrows it to one. |
+| `mcp_call` | Calls `{ server, tool, arguments }` and returns the MCP result text. |
+
+`mcp_list` prints one block per server: `name v<version> (N tools) — <blurb>`, then one line per tool plus its schema. Detail adapts to the catalogue size so a 200-tool server stays readable:
+
+| Tools on the server | Description | Schema | Entries shown |
+|---|---|---|---|
+| ≤ 12 | 400 chars | 2,000 chars | all |
+| ≤ 40 | 160 chars | 600 chars | all |
+| > 40 | 120 chars | omitted | 60, then `(+N more tools)` |
+
+The blurb comes from the hub file (`"description"` or `"title"` on the server entry) and falls back to the MCP `initialize` response (`serverInfo.title` / `instructions`). Most servers send neither, so add a `description` to `~/.bb/mcp.json` when you want one. Tools that advertise `annotations.readOnlyHint` are marked `[read-only]` and reported to BB as read-only results.
+
+### Protocol details the client honours
+
+| Area | Behaviour |
+|---|---|
+| `initialize` capabilities | Advertises `roots`, so servers resolve workspace paths instead of demanding absolute ones |
+| `roots/list` | Answered with the thread's workspace root as a `file://` URI |
+| `ping` | Answered |
+| `sampling/createMessage`, `elicitation/*` | Answered with method-not-found so a server never waits on a reply this provider cannot produce |
+| `notifications/progress` | Resets the request timeout, so a tool that streams progress can outlive the 120 s default |
+| `annotations.readOnlyHint` / `destructiveHint` | Surfaced in `mcp_list` and used for the call's read-only flag |
+
+Design points:
+
+- **One source of truth.** Servers come from `~/.bb/mcp.json` and `<project>/.bb/mcp.json`, with `${VAR}` values resolved from `mcp.local.json` first and then the host environment. Nothing is configured here that MCP Hub does not already own.
+- **stdio only for now.** Entries with `url` are reported as skipped by `mcp_list` rather than silently ignored.
+- **On demand.** A server process starts on first use and is stopped after 120 s idle, so a thread that never touches MCP pays nothing but the two tool schemas.
+- **Per-thread off switch.** BB's disallowed-tool list is respected, so a thread that should not reach MCP hides both tools.
+- **Failures stay in the turn.** A dead or slow server returns a tool error with its stderr tail instead of breaking the session.
+
+## Skills and instructions
+
+BB owns skill discovery. When a plugin or the skill library installs skills, BB scans the roots and sends this provider `skills/configure` with `{ roots: [{ id, path, skills: [{ name, description }] }] }`. The provider does not re-scan or copy anything:
+
+- Root paths are listed once and skills are deduplicated, so each entry costs one line instead of one line plus a path. On a host with 56 skills the whole section is ~4.5 KB.
+- Descriptions shrink through tiers (220/120/90/60/0 chars) before any skill is dropped, so a large catalogue keeps full coverage with shorter blurbs rather than hiding the tail.
+- Only a catalogue that cannot fit even as bare names is truncated, and that case still names every remaining skill and says to read `<name>/SKILL.md`, which states its own description and usage.
+- The body is read with `read_file` only when a request matches, so an idle skill costs one line of prompt.
+- A new `skills/configure` replaces the catalogue; the next turn picks it up.
+
+`instructionMode` decides how BB's thread instructions meet this provider's own base prompt:
+| Mode | System prompt |
+|---|---|
+| `append` (default) | Provider base prompt + workspace + BB instructions + skills |
+| `replace` | Workspace + BB instructions + skills (base prompt dropped) |
+
+`replace` with no instructions falls back to `append`, so a thread can never lose the base prompt with nothing to replace it.
 
 ## Install in BB
 

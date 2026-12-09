@@ -33,6 +33,7 @@ import {
 } from "./models.js";
 import { compactHistory } from "./history.js";
 import { describeError, logWarn } from "./log.js";
+import { skillRegistry } from "./skills.js";
 import type { StoredThreadState, ThreadSessionStore } from "./session-store.js";
 import {
   buildToolDefinitions,
@@ -60,6 +61,8 @@ export interface LiveThreadSession {
   providerThreadId: string;
   cwd: string;
   options: BridgeExecutionOptions;
+  /** How BB's instructions combine with this provider's own base prompt. */
+  instructionMode?: "append" | "replace";
   dynamicTools: DynamicTool[];
   disallowedTools: Set<string>;
   messages: GatewayMessage[];
@@ -69,6 +72,8 @@ export interface LiveThreadSession {
   queuedSteers: PromptInput[][];
   /** Set by `thread/discard`; a turn still unwinding must not resurrect the history. */
   discarded: boolean;
+  /** Bridge request id of the in-flight turn, so a cancel can target it. */
+  activeTurnRequestId?: string | number | null;
 }
 
 export type EmitDeltasFn = (threadId: string, deltas: ThreadDelta[]) => void;
@@ -88,16 +93,25 @@ function readProviderOptNumber(opts: Record<string, unknown> | undefined, key: s
   return typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback;
 }
 
-function buildSystemPrompt(session: LiveThreadSession): string {
+export function buildSystemPrompt(session: LiveThreadSession): string {
   const extra = session.options.instructions?.trim();
   const planNote =
     session.options.promptMode === "plan"
       ? "\n\n[Plan mode] Analyze and propose a clear plan before modifying files unless explicitly asked to execute."
       : "";
   const cwdLine = `\nWorkspace root: ${session.cwd}`;
-  return extra
-    ? `${BASE_SYSTEM_PROMPT}${cwdLine}${planNote}\n\n${extra}`
-    : `${BASE_SYSTEM_PROMPT}${cwdLine}${planNote}`;
+
+  // `replace` means BB's instructions stand in for this provider's own base
+  // prompt. With no instructions to replace it with, the base stays.
+  const replaceBase = session.instructionMode === "replace" && extra !== undefined;
+  const head = `${replaceBase ? "" : BASE_SYSTEM_PROMPT}${cwdLine}${planNote}`;
+  const parts = [head];
+  if (extra) parts.push(extra);
+
+  const skills = skillRegistry.renderPromptSection();
+  if (skills) parts.push(skills);
+
+  return parts.join("\n\n");
 }
 
 export function promptInputToGatewayUserMessage(
@@ -360,7 +374,7 @@ export async function runAgentTurn(args: {
     );
     persist();
 
-    const tools = buildToolDefinitions(session.dynamicTools, session.disallowedTools);
+    const tools = buildToolDefinitions(session.dynamicTools, session.disallowedTools, session.cwd);
     const system = buildSystemPrompt(session);
 
     let stepCount = 0;
