@@ -31,6 +31,7 @@ import {
   type BridgeErrorData,
   type BridgeJsonRpcResponse,
   type JsonRpcMessage,
+  type PromptInput,
   type ThreadDelta,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
@@ -323,6 +324,54 @@ function sendZodError(id: string | number, method: string, error: z.ZodError) {
     BRIDGE_JSON_RPC_ERRORS.INVALID_PARAMS,
     `Invalid params for "${method}": ${error.issues.map((i) => i.message).join("; ")}`,
   );
+}
+
+/**
+ * Start one turn and, once it unwinds, answer any steer that arrived too late to
+ * be drained inside it. Without the follow-up such a message was accepted and
+ * then sat in the queue until the user happened to send something else.
+ */
+function launchTurn(
+  session: LiveThreadSession,
+  input: PromptInput[],
+  options: LiveThreadSession["options"],
+  request: { id: string | number; clientRequestId?: string },
+): void {
+  session.running = true;
+  session.activeTurnRequestId = request.id;
+  session.activeTurnClientRequestId = request.clientRequestId;
+  if (request.clientRequestId) {
+    emitDeltas(session.threadId, [{ kind: "input.accepted", clientRequestId: request.clientRequestId }]);
+  }
+
+  const turn = runAgentTurn({
+    session,
+    input,
+    options,
+    store: getStore(),
+    toolCallTracker,
+    emit: emitDeltas,
+    approvals: {
+      grants: approvalGrants,
+      ask: (approval) => requestApprovalFromBb({ ...approval, providerThreadId: session.providerThreadId }),
+    },
+    accountStore: getAccountStore(),
+  })
+    .catch((error) => logWarn(`turn failed on ${session.threadId}: ${describeError(error)}`))
+    .finally(() => {
+      session.activeTurnRequestId = null;
+      session.activeTurnClientRequestId = null;
+      runningTurns.delete(turn);
+      drainQueuedSteers(session);
+    });
+  runningTurns.add(turn);
+}
+
+function drainQueuedSteers(session: LiveThreadSession): void {
+  if (session.discarded || session.running) return;
+  const next = session.queuedSteers.shift();
+  if (next === undefined) return;
+  launchTurn(session, next, session.options, { id: `steer_${randomUUID()}` });
 }
 
 async function handleRequest(request: { id: string | number; method: string; params?: unknown }) {
@@ -649,42 +698,21 @@ async function handleRequest(request: { id: string | number; method: string; par
         liveSessions.set(p.threadId, session);
       }
       if (session.running) {
-        const msg = "A turn is already active on this thread.";
-        io.sendError(request.id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, msg, {
-          recovery: { kind: "staleTurn", message: msg, retryable: false },
-        } satisfies BridgeErrorData);
+        // A message typed while the agent works arrives as `turn/start`, not
+        // `turn/steer`. The provider advertises steerMode "queue", so queue it:
+        // rejecting it made BB show a thread error and retry the message as an
+        // agent-only turn after the current one finished.
+        session.queuedSteers.push(p.input);
+        emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
+        io.sendResult(request.id, { threadId: p.threadId });
         return;
       }
 
-      // Claim the session before anything async runs: two concurrent
-      // `turn/start`s would otherwise both pass the guard and interleave their
-      // messages on the same history.
-      session.running = true;
-      session.activeTurnRequestId = request.id;
-      session.activeTurnClientRequestId = p.clientRequestId;
-      emitDeltas(p.threadId, [{ kind: "input.accepted", clientRequestId: p.clientRequestId }]);
       io.sendResult(request.id, { threadId: p.threadId });
-
-      const turn = runAgentTurn({
-        session,
-        input: p.input,
-        options: p.options,
-        store: getStore(),
-        toolCallTracker,
-        emit: emitDeltas,
-        approvals: {
-          grants: approvalGrants,
-          ask: (request) => requestApprovalFromBb({ ...request, providerThreadId: session.providerThreadId }),
-        },
-        accountStore: getAccountStore(),
-      })
-        .catch((error) => logWarn(`turn failed on ${p.threadId}: ${describeError(error)}`))
-        .finally(() => {
-          session.activeTurnRequestId = null;
-          session.activeTurnClientRequestId = null;
-          runningTurns.delete(turn);
-        });
-      runningTurns.add(turn);
+      launchTurn(session, p.input, p.options as LiveThreadSession["options"], {
+        id: request.id,
+        clientRequestId: p.clientRequestId,
+      });
       return;
     }
 
