@@ -55,6 +55,15 @@ Summaries are written to the session, so a resumed thread starts from the summar
 
 `BB_CCAPI_HISTORY_MAX_CHARS` overrides the 600,000-character budget (values below 1,000 and non-numbers are ignored). It is mainly useful for watching summarization happen: set it to `20000`, run a few turns, and the session store shows the summary message at the head of the history.
 
+### Prompt cache
+
+The provider caches request prefixes, so only the uncached part is billed at the input rate and a cache read costs a fraction of it. Two decisions keep that prefix stable:
+
+- The system prompt carries no working directory. The workspace root is announced in the first user message instead, so switching worktrees does not invalidate the base prompt and the tool schemas behind it. Measured on a fresh worktree: 34,063 uncached input before the change, 271 after.
+- Within a turn the message prefix only grows, and summarization rewrites only the oldest turns, so the cache survives across steps.
+
+To see where a run's tokens go, create `~/.bb/plugins/commandcode-api/bridge-data/debug.on`. Each step then appends a line to `debug.jsonl` in the same directory with its key, cache read, uncached input, message count, and fingerprints of the system prompt, tool definitions and message prefix. Delete the file to stop it.
+
 ## MCP tools
 
 A thread on this provider gets two tools that proxy the MCP servers the host already configures:
