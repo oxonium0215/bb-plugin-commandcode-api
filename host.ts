@@ -214,6 +214,9 @@ function requestApprovalFromBb(args: {
       params: {
         threadId: args.threadId,
         providerThreadId: args.providerThreadId,
+        // Required by BB's params schema, and an omitted key fails the parse:
+        // items carry no turn id on this bridge, so the scope is left to BB.
+        turnId: null,
         payload,
       },
     } as unknown as JsonRpcMessage);
