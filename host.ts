@@ -45,6 +45,7 @@ import { parseProviderCheckpointId, resolveCheckpointSlice } from "./src/checkpo
 import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capabilities.js";
 import { trimTrailingDanglingToolCalls } from "./src/tool-repair.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
+import { withNoTurnFallback } from "./src/deltas.js";
 import { buildThreadIdentityDeltas } from "./src/identity.js";
 import { describeError, logWarn } from "./src/log.js";
 import { probeGatewayApiKey } from "./src/gateway.js";
@@ -113,7 +114,13 @@ const sendNotification = (method: string, params: unknown) => {
 
 const emitDeltas = (threadId: string, deltas: ThreadDelta[]) => {
   if (deltas.length === 0) return;
-  sendNotification(THREAD_DELTA_NOTIFICATION_METHOD, { threadId, deltas });
+  // Items carry no turn id (see the delta note in runAgentTurn), so BB has to
+  // resolve their scope itself. When it cannot — a thread whose assembly state
+  // has drifted — the fallback turns the drop into a visible thread event.
+  sendNotification(THREAD_DELTA_NOTIFICATION_METHOD, {
+    threadId,
+    deltas: withNoTurnFallback(threadId, deltas),
+  });
 };
 
 const toolCallTracker = createPendingToolCallTracker({
