@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
   BridgeExecutionOptions,
@@ -65,6 +65,10 @@ const BASE_SYSTEM_PROMPT = [
  * model steps it took and how many tokens they cost. Nothing here is
  * user-visible; it exists so runs can be compared instead of guessed at.
  */
+/** Short stable fingerprint, for telling one request prefix from another. */
+function hashText(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 12);
+}
 function logTurnSummary(
   session: LiveThreadSession,
   status: string,
@@ -132,12 +136,17 @@ export function buildSystemPrompt(session: LiveThreadSession): string {
   // `replace` means BB's instructions stand in for this provider's own base
   // prompt. With no instructions to replace it with, the base stays.
   const replaceBase = session.instructionMode === "replace" && extra !== undefined;
-  const head = `${replaceBase ? "" : BASE_SYSTEM_PROMPT}${cwdLine}${planNote}`;
+  const head = `${replaceBase ? "" : BASE_SYSTEM_PROMPT}${planNote}`;
   const parts = [head];
   if (extra) parts.push(extra);
 
   const skills = skillRegistry.renderPromptSection();
   if (skills) parts.push(skills);
+
+  // Last on purpose. The provider caches the request prefix, and the working
+  // directory changes with every worktree: keeping it here costs one cached
+  // block instead of invalidating the base prompt and tool schemas behind it.
+  parts.push(cwdLine.trim());
 
   return parts.join("\n\n");
 }
@@ -480,6 +489,8 @@ export async function runAgentTurn(args: {
       let messageItemId: string | null = null;
       let messageText = "";
       let stepUsage: GatewayUsage | undefined;
+      const systemHash = hashText(system);
+      const toolsHash = hashText(JSON.stringify(tools.map((tool) => [tool.name, tool.parameters])));
 
       const attemptErrors: Array<{ label: string; keyPreview: string; message: string }> = [];
 
@@ -654,6 +665,23 @@ export async function runAgentTurn(args: {
           closeReasoning();
           closeMessage();
           accountStore.markSuccess(candidate.fingerprint);
+          store.appendDebug({
+            event: "step",
+            thread: session.providerThreadId,
+            step: stepCount,
+            key: maskApiKey(candidate.apiKey),
+            cached: stepUsage?.cacheReadTokens ?? 0,
+            uncached: stepUsage?.inputTokens ?? 0,
+            output: (stepUsage?.outputTokens ?? 0) + (stepUsage?.reasoningTokens ?? 0),
+            messages: session.messages.length,
+            systemHash,
+            headHash: hashText(system.slice(0, 800)),
+            extraHash: hashText(options.instructions ?? ""),
+            sysLen: system.length,
+            toolsHash,
+            prefixHash: hashText(JSON.stringify(session.messages.slice(0, -1))),
+            lastHash: hashText(JSON.stringify(session.messages.at(-1) ?? null)),
+          });
           break;
         } catch (err) {
           if (abortController.signal.aborted) {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GatewayMessage } from "./gateway.js";
 import { describeError, logWarn } from "./log.js";
@@ -40,6 +40,20 @@ export class ThreadSessionStore {
   constructor(dataDir: string) {
     this.dir = join(dataDir, "sessions");
     mkdirSync(this.dir, { recursive: true });
+  }
+
+  /**
+   * Off unless `<dataDir>/debug.on` exists: a diagnostic, not state. When on it
+   * appends one line per step so cache behaviour can be compared between runs.
+   */
+  appendDebug(event: Record<string, unknown>): void {
+    try {
+      const root = join(this.dir, "..");
+      if (!existsSync(join(root, "debug.on"))) return;
+      appendFileSync(join(root, "debug.jsonl"), `${JSON.stringify({ ts: Date.now(), ...event })}\n`, "utf8");
+    } catch {
+      // Diagnostics never break a turn.
+    }
   }
 
   private pathFor(providerThreadId: string): string {

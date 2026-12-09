@@ -150,8 +150,10 @@ describe("buildSystemPrompt", () => {
       makeSession({ options: { instructions: "Be terse." } as BridgeExecutionOptions }),
     );
     expect(prompt).toContain("running directly inside BB");
-    expect(prompt).toContain("Workspace root: C:\\work\\repo");
-    expect(prompt.endsWith("Be terse.")).toBe(true);
+    expect(prompt).toContain("Be terse.");
+    // The workspace root rides last so a new worktree only changes the tail of
+    // the request prefix, which is what the provider's cache keys on.
+    expect(prompt.trimEnd().endsWith("Workspace root: C:\\work\\repo")).toBe(true);
   });
 
   it("drops the provider base prompt when BB asks to replace instructions", () => {
