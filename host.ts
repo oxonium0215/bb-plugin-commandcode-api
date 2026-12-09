@@ -42,6 +42,7 @@ import {
 import { runAgentTurn, type LiveThreadSession } from "./src/agent.js";
 import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth.js";
 import { parseProviderCheckpointId, resolveCheckpointSlice } from "./src/checkpoints.js";
+import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capabilities.js";
 import { trimTrailingDanglingToolCalls } from "./src/tool-repair.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
 import { buildThreadIdentityDeltas } from "./src/identity.js";
@@ -234,8 +235,9 @@ async function handleRequest(request: { id: string | number; method: string; par
           threadArchive: false,
           threadRename: false,
           threadGoalClear: false,
-          fork: "checkpoint",
+          fork: PROVIDER_FORK_CAPABILITY,
           approvalEnforcedBy: "runtime",
+          permissionModes: [...PROVIDER_PERMISSION_MODES],
           grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
           steerMode: "queue",
           skills: { configure: true },

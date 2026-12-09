@@ -9,6 +9,7 @@ import {
   type AccountStatusKind,
   type AccountStrategy,
 } from "./src/account-state.js";
+import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capabilities.js";
 import {
   DEFAULT_BASE_URL,
   DEFAULT_MAX_TURNS,
@@ -524,11 +525,11 @@ export default async function plugin(bb: BbPluginApi) {
     capabilities: {
       supportsServiceTier: false,
       supportsNativeUserQuestion: false,
-      fork: "tip",
+      fork: PROVIDER_FORK_CAPABILITY,
       supportsManualCompaction: false,
       supportsThreadArchive: false,
       supportsThreadRename: false,
-      permissionModes: ["accept-edits", "auto", "full"],
+      permissionModes: [...PROVIDER_PERMISSION_MODES],
       reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     },
     composerActions: ["plan"],
