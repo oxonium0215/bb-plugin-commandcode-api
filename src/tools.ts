@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type {
   createPendingToolCallTracker,
   DeltaItemShape,
@@ -22,6 +22,10 @@ const SKIP_DIRS = new Set([".git", "node_modules", "target", ".next", ".venv", "
 export interface ToolRunContext {
   cwd: string;
   permissionMode: PermissionMode;
+  /** BB's scope for this turn; `full` lifts the workspace boundary. */
+  permissionScope?: string;
+  /** Extra writable roots BB adds to the workspace boundary. */
+  extraWriteRoots?: readonly string[];
   threadId: string;
   providerThreadId: string;
   disallowedTools: ReadonlySet<string>;
@@ -55,13 +59,40 @@ function resolveTargetPath(cwd: string, rawPath: string): string {
   return isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwd, rawPath);
 }
 
-function assertWriteAllowed(ctx: ToolRunContext, absPath: string): string | null {
-  if (ctx.permissionMode === "full") return null;
-  const rel = relative(resolve(ctx.cwd), absPath);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    return `Permission denied: "${absPath}" is outside workspace "${ctx.cwd}" in ${ctx.permissionMode} mode.`;
+export interface WriteBoundary {
+  cwd: string;
+  permissionMode: string;
+  permissionScope?: string;
+  extraRoots: readonly string[];
+}
+
+/**
+ * What this provider actually enforces: file tools may only touch paths inside
+ * the workspace (or a root BB added to it), unless the turn runs with `full`
+ * permissions (BB sends `permissionMode: "full"` and `permissionScope: "full"`
+ * together). Returns the refusal message, or null when allowed.
+ */
+export function checkWriteBoundary(boundary: WriteBoundary, absPath: string): string | null {
+  if (boundary.permissionMode === "full") return null;
+  if (boundary.permissionScope === "full") return null;
+  for (const root of [boundary.cwd, ...boundary.extraRoots]) {
+    const rel = relative(resolve(root), absPath);
+    const escapes = rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+    if (!escapes) return null;
   }
-  return null;
+  return `Permission denied: "${absPath}" is outside the writable roots (${boundary.cwd}) in ${boundary.permissionMode} mode.`;
+}
+
+function assertWriteAllowed(ctx: ToolRunContext, absPath: string): string | null {
+  return checkWriteBoundary(
+    {
+      cwd: ctx.cwd,
+      permissionMode: ctx.permissionMode,
+      permissionScope: ctx.permissionScope,
+      extraRoots: ctx.extraWriteRoots ?? [],
+    },
+    absPath,
+  );
 }
 
 function globToRegExp(pattern: string): RegExp {
