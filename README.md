@@ -35,7 +35,7 @@ An ACP wrapper spawns `cmd -p` on every prompt, whereas `bb-plugin-commandcode-a
 | Base system and built-in tool payload | Full CLI system prompt, hooks, MCP catalogs, and session replay per turn | `~462 chars` system base + `~3.9 KB` tool schemas (`~1.1k` base tokens) |
 | Built-in parallel tools | Spawns through CLI wrapper | `6` native in-process tools (`read_file`, `write_file`, multi-hunk `edit_file`, `grep`, `glob`, `bash`) + BB dynamic tools |
 | Permission modes | `2` global modes (`--yolo` on vs read-only) | `3` BB modes (`accept-edits`, `auto`, `full`) with workspace enforcement |
-| Session fork and branching | `0` (`fork: "none"`) | Supported (`fork: "tip"`, `thread/resume`, `thread/fork`) |
+| Session fork and branching | `0` (`fork: "none"`) | Supported (`fork: "checkpoint"`, `thread/resume`, `thread/fork`) |
 | Turn-level history durability | Replayed from the session log on every spawn | Flushed after each exchange (`sessions/<id>.json`), plus a bounded inline-image/char budget per request |
 | Token usage granularity | Context fill only | `4` counters (`input`, `cached`, `output`, `reasoning` tokens) |
 | Concurrent accounts and failover | `1` active credential per host | `N` GUI/env keys (`failover` / `round-robin`, auto-cooldowns, `5h`/`wk`/`mo` limits) |
@@ -63,6 +63,18 @@ The provider caches request prefixes, so only the uncached part is billed at the
 - Within a turn the message prefix only grows, and summarization rewrites only the oldest turns, so the cache survives across steps.
 
 To see where a run's tokens go, create `~/.bb/plugins/commandcode-api/bridge-data/debug.on`. Each step then appends a line to `debug.jsonl` in the same directory with its key, cache read, uncached input, message count, and fingerprints of the system prompt, tool definitions and message prefix. Delete the file to stop it.
+
+## Permissions and workspace boundary
+
+Outside `full` mode the provider enforces one boundary itself:
+
+- `write_file` and `edit_file` may only touch paths inside the thread's workspace, or inside a root BB adds as an extra writable root (`providerOptions.additionalWorkspaceWriteRoots`).
+- `bash` refuses to start in a working directory outside those same roots.
+- `permissionMode: "full"` or `permissionScope: "full"` removes the boundary.
+
+Commands are not sandboxed. Once `bash` starts, the command runs with the host user's permissions and can write outside the workspace, reach the network, or delete anything that user can. There is no filesystem or network isolation layer here, and `accept-edits` and `auto` differ only in who approves a tool call — both enforce the same workspace boundary.
+
+Checkpoint forks are implemented: every turn boundary carries a `providerCheckpointId` (`ccapi:<providerThreadId>:<messageCount>`), and `thread/fork` slices the stored history at that point. This is what BB's rewind-and-edit uses — rewinding to an earlier message and editing it forks a new thread that starts from the history exactly as it stood at that turn.
 
 ## MCP tools
 
