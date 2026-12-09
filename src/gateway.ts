@@ -334,10 +334,22 @@ export interface StreamGenerateArgs {
   signal?: AbortSignal;
 }
 
+/**
+ * One non-tool completion over the same gateway stream. Used for work that is
+ * not part of the conversation, such as condensing history before a turn.
+ */
+export async function completeGatewayText(
+  args: Omit<StreamGenerateArgs, "tools" | "reasoningEffort">,
+): Promise<string> {
+  let text = "";
+  for await (const event of streamGatewayGenerate({ ...args, tools: [] })) {
+    if (event.type === "text-delta") text += event.text;
+  }
+  return text;
+}
 export async function* streamGatewayGenerate(
   args: StreamGenerateArgs,
-): AsyncGenerator<GatewayStreamEvent> {
-  const baseURL = (args.baseURL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+): AsyncGenerator<GatewayStreamEvent> {  const baseURL = (args.baseURL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
   const effortSet = new Set<string>(GATEWAY_EFFORTS);
   const params: Record<string, unknown> = {
     model: args.model,

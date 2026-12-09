@@ -32,6 +32,8 @@ import {
   type DiscoveredModel,
 } from "./models.js";
 import { compactHistory } from "./history.js";
+import { completeGatewayText } from "./gateway.js";
+import { compactWithSummary } from "./summarize.js";
 import { describeError, logWarn } from "./log.js";
 import { skillRegistry } from "./skills.js";
 import type { StoredThreadState, ThreadSessionStore } from "./session-store.js";
@@ -405,12 +407,8 @@ export async function runAgentTurn(args: {
 
       // The gateway stream is stateless, so the whole retained history rides
       // every step; bound it before sending rather than after it is too late.
-      const compacted = compactHistory(session.messages);
-      if (compacted !== session.messages) {
-        session.messages = compacted;
-        persist();
-      }
-
+      // Pick the paying account first: over the budget, condensing the oldest
+      // turns costs one completion on that key.
       const selection = accountStore.selectCandidates(pool.accounts, strategy, Date.now(), {
         modelMinimumPlan: modelInfo.minimumPlan,
       });
@@ -426,6 +424,24 @@ export async function runAgentTurn(args: {
         throw new GatewayError("No enabled Command Code accounts available.", "unauthorized", 401, false);
       }
       const candidates = selection.candidates;
+
+      const compacted = await compactWithSummary(session.messages, (request) =>
+        completeGatewayText({
+          apiKey: candidates[0]!.apiKey,
+          baseURL,
+          http1,
+          cwd: session.cwd,
+          model: modelInfo.id,
+          system: request.system,
+          messages: request.messages,
+          maxTokens: request.maxTokens,
+          signal: abortController.signal,
+        }),
+      );
+      if (compacted !== session.messages) {
+        session.messages = compacted;
+        persist();
+      }
 
       let assistantBlocks: GatewayContentBlock[] = [];
       let pendingCalls: Array<{ callId: string; name: string; input: Record<string, unknown> }> = [];

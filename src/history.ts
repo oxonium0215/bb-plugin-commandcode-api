@@ -4,6 +4,23 @@ import type { GatewayMessage, GatewayContentBlock } from "./gateway.js";
 export const DEFAULT_MAX_HISTORY_IMAGE_BYTES = 2 * 1024 * 1024;
 /** Serialized characters of conversation history kept before the oldest turns are dropped. */
 export const DEFAULT_MAX_HISTORY_CHARS = 600_000;
+/** Overrides the history budget, mostly so summarization can be exercised on purpose. */
+export const HISTORY_MAX_CHARS_ENV = "BB_CCAPI_HISTORY_MAX_CHARS";
+
+/**
+ * The history budget: the constant, or whatever the environment asks for when it
+ * names a positive number of characters with a sane lower bound.
+ */
+export function resolveMaxHistoryChars(
+  env: NodeJS.ProcessEnv = process.env,
+  fallback = DEFAULT_MAX_HISTORY_CHARS,
+): number {
+  const raw = env[HISTORY_MAX_CHARS_ENV];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1_000) return fallback;
+  return Math.floor(parsed);
+}
 
 const OMITTED_IMAGE_TEXT =
   "[image omitted: the conversation exceeded its inline image budget; re-attach it if it is still needed]";
@@ -87,5 +104,5 @@ export function compactHistory(
     messages,
     options.maxImageBytes ?? DEFAULT_MAX_HISTORY_IMAGE_BYTES,
   );
-  return dropOldestTurns(offloaded, options.maxChars ?? DEFAULT_MAX_HISTORY_CHARS);
+  return dropOldestTurns(offloaded, options.maxChars ?? resolveMaxHistoryChars());
 }

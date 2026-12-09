@@ -12,6 +12,7 @@
 - Reaches the host's MCP servers without an ACP harness: `mcp_list` and `mcp_call` read the same `~/.bb/mcp.json` / `<project>/.bb/mcp.json` files MCP Hub writes, start a stdio server on demand (~50 ms for `agy-fast`), and hold it only while the agent keeps using it.
 - Uses the skills BB installs for the host: `skills/configure` hands over skill names, descriptions and roots, and the prompt lists them with the file to read, so skill bodies stay on disk until a request matches one.
 - Honours BB's `instructionMode`: `append` keeps this provider's base prompt and adds BB's instructions, `replace` lets BB's instructions stand in for the base.
+- Keeps long threads usable: once the retained history passes its character budget, the oldest complete turns are replaced by a model-written summary (what was asked, what changed, what is open) instead of being dropped. If that completion fails, the previous mechanical trim still applies, so a turn never depends on it.
 
 ## Screenshots
 
@@ -40,6 +41,19 @@ An ACP wrapper spawns `cmd -p` on every prompt, whereas `bb-plugin-commandcode-a
 | Concurrent accounts and failover | `1` active credential per host | `N` GUI/env keys (`failover` / `round-robin`, auto-cooldowns, `5h`/`wk`/`mo` limits) |
 | External binaries required | `2` packages (`cmd` CLI + ACP adapter on `PATH`) | `0` external binaries required |
 | MCP access | Whole MCP catalog injected into every turn by the CLI | `2` generic tools; a server starts only when called (`~52 ms`) and is reaped after `120 s` idle |
+
+## Context budget
+
+The gateway stream is stateless, so every step re-sends the whole retained history. Two budgets keep that bounded:
+
+| Budget | Default | Behaviour when exceeded |
+|---|---|---|
+| Inline images | 2 MB of base64 per conversation | Oldest images are replaced by a placeholder, oldest first |
+| Serialized history | 600,000 characters | The oldest complete turns are summarized by one tool-less completion on the same model, and the summary takes their place; the retained tail is trimmed to half the budget first so the next turn does not re-trigger it |
+
+Summaries are written to the session, so a resumed thread starts from the summarized history. The mechanical trim runs afterwards as a safety net (and alone if the summary call fails), and cuts only at user-message boundaries so an assistant tool call never loses its result.
+
+`BB_CCAPI_HISTORY_MAX_CHARS` overrides the 600,000-character budget (values below 1,000 and non-numbers are ignored). It is mainly useful for watching summarization happen: set it to `20000`, run a few turns, and the session store shows the summary message at the head of the history.
 
 ## MCP tools
 
