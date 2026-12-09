@@ -201,7 +201,11 @@ function requestApprovalFromBb(args: {
         `approval ${id} on ${args.threadId}: decision=${answer.decision}` +
           (error === null || error === undefined ? "" : ` error=${describeError(error)}`),
       );
-      resolve(answer);
+      resolve(
+        error === null || error === undefined
+          ? answer
+          : { ...answer, decision: "deny", failure: describeError(error) },
+      );
     });
     io.send({
       jsonrpc: "2.0",

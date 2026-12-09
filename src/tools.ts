@@ -8,7 +8,7 @@ import type {
   PermissionMode,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { GatewayToolDef } from "./gateway.js";
-import type { ApprovalDecision } from "./approvals.js";
+import type { ApprovalOutcome } from "./approvals.js";
 import { mcpManager } from "./mcp/manager.js";
 import { inferImageMimeType, isImageFilePath, MAX_VISION_IMAGE_BYTES } from "./vision.js";
 
@@ -36,7 +36,7 @@ export interface ToolRunContext {
     itemId: string;
     path?: string;
     command?: string;
-  }) => Promise<ApprovalDecision>;
+  }) => Promise<ApprovalOutcome>;
   /** Records an `allow_for_session` decision as a writable root for the thread. */
   grantWriteRoot?: (root: string) => void;
   /** Provider item id of the tool call in flight, used as the approval subject. */
@@ -87,7 +87,7 @@ export interface WriteEscalation {
     itemId: string;
     path?: string;
     command?: string;
-  }) => Promise<ApprovalDecision>;
+  }) => Promise<ApprovalOutcome>;
   grant: (root: string) => void;
   itemId: string;
   /** Root granted for the session when BB answers `allow_for_session`. */
@@ -136,13 +136,19 @@ export async function resolveWriteBoundary(args: {
   if (args.escalation === undefined) return refusal;
 
   const { escalation } = args;
-  const decision = await escalation.request({
+  const outcome = await escalation.request({
     reason: refusal,
     itemId: escalation.itemId,
     ...(escalation.command === undefined ? { path: args.absPath } : { command: escalation.command }),
   });
-  if (decision === "deny") return `${refusal} BB declined the approval request.`;
-  if (decision === "allow_for_session") escalation.grant(escalation.grantRoot);
+  if (outcome.decision === "deny") {
+    // A broken round trip and a deliberate refusal look the same to the model
+    // unless the bridge error is spelled out, and then nothing can be diagnosed.
+    return outcome.failure === undefined
+      ? `${refusal} BB declined the approval request.`
+      : `${refusal} BB rejected the approval request: ${outcome.failure}`;
+  }
+  if (outcome.decision === "allow_for_session") escalation.grant(escalation.grantRoot);
   return null;
 }
 

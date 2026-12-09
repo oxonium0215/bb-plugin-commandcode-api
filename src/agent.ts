@@ -1032,7 +1032,10 @@ export async function runAgentTurn(args: {
                   if (answer.writeRoots.length > 0) {
                     approvals.grants.add(session.threadId, answer.writeRoots);
                   }
-                  return answer.decision;
+                  return {
+                    decision: answer.decision,
+                    ...(answer.failure === undefined ? {} : { failure: answer.failure }),
+                  };
                 },
                 grantWriteRoot: (root: string) => approvals.grants.add(session.threadId, [root]),
               }

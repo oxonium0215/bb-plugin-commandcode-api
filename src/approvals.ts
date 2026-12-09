@@ -27,7 +27,12 @@ export interface ApprovalAnswer {
   decision: ApprovalDecision;
   /** Roots BB granted for the rest of the thread on `allow_for_session`. */
   writeRoots: readonly string[];
+  /** Why a refusal happened when the round trip itself broke. */
+  failure?: string;
 }
+
+/** What a tool sees: the decision, plus the bridge error when there was one. */
+export type ApprovalOutcome = Omit<ApprovalAnswer, "writeRoots">;
 
 function readStringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];

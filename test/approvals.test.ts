@@ -91,7 +91,7 @@ describe("SessionGrantStore", () => {
 });
 
 describe("resolveWriteBoundary", () => {
-  const escalation = (decision: "allow_once" | "allow_for_session" | "deny") => {
+  const escalation = (decision: "allow_once" | "allow_for_session" | "deny", failure?: string) => {
     const seen: Array<{ reason: string; itemId: string; path?: string; command?: string }> = [];
     const granted: string[] = [];
     return {
@@ -100,7 +100,7 @@ describe("resolveWriteBoundary", () => {
       value: {
         request: async (args: { reason: string; itemId: string; path?: string; command?: string }) => {
           seen.push(args);
-          return decision;
+          return failure === undefined ? { decision } : { decision, failure };
         },
         grant: (root: string) => granted.push(root),
         itemId: "tool_call_1",
@@ -141,6 +141,12 @@ describe("resolveWriteBoundary", () => {
     const message = await resolveWriteBoundary({ boundary: boundary(), absPath: outside, escalation: ask.value });
     expect(message).toBe(`${checkWriteBoundary(boundary(), outside)} BB declined the approval request.`);
     expect(ask.granted).toEqual([]);
+  });
+
+  it("spells out the bridge error when the request itself failed", async () => {
+    const ask = escalation("deny", "Invalid params");
+    const message = await resolveWriteBoundary({ boundary: boundary(), absPath: outside, escalation: ask.value });
+    expect(message).toBe(`${checkWriteBoundary(boundary(), outside)} BB rejected the approval request: Invalid params`);
   });
 
   it("asks about the command, not the cwd, for bash", async () => {
