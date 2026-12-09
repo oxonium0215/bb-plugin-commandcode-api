@@ -15,6 +15,7 @@ import {
   type AccountStrategy,
 } from "./account-state.js";
 import { resolveCommandCodeAccountPool } from "./auth.js";
+import { buildProviderCheckpointId } from "./checkpoints.js";
 import { DEFAULT_BASE_URL, DEFAULT_MAX_TURNS } from "./constants.js";
 import {
   GatewayError,
@@ -44,6 +45,7 @@ import {
   type PendingToolCallTracker,
   type ToolRunContext,
 } from "./tools.js";
+import { appendUnansweredToolResults } from "./tool-repair.js";
 import {
   describeImageWithVisionModel,
   inferImageMimeType,
@@ -113,11 +115,21 @@ function logTurnSummary(
   );
 }
 
+/**
+ * Turn options as this provider reads them: the bridge schema plus the wider
+ * permission scope BB sends when a host allows edits outside the workspace.
+ * Distributive, because the bridge schema is a union keyed on permissionMode.
+ */
+type WithWidePermissionScope<T> = T extends unknown
+  ? Omit<T, "permissionScope"> & { permissionScope?: string }
+  : never;
+export type TurnOptions = WithWidePermissionScope<BridgeExecutionOptions>;
+
 export interface LiveThreadSession {
   threadId: string;
   providerThreadId: string;
   cwd: string;
-  options: BridgeExecutionOptions;
+  options: TurnOptions;
   /** How BB's instructions combine with this provider's own base prompt. */
   instructionMode?: "append" | "replace";
   dynamicTools: DynamicTool[];
@@ -131,6 +143,8 @@ export interface LiveThreadSession {
   discarded: boolean;
   /** Bridge request id of the in-flight turn, so a cancel can target it. */
   activeTurnRequestId?: string | number | null;
+  /** BB's own id for the in-flight turn, echoed back as `providerTurnId`. */
+  activeTurnClientRequestId?: string | null;
 }
 
 export type EmitDeltasFn = (threadId: string, deltas: ThreadDelta[]) => void;
@@ -148,6 +162,13 @@ function readProviderOptBool(opts: Record<string, unknown> | undefined, key: str
 function readProviderOptNumber(opts: Record<string, unknown> | undefined, key: string, fallback: number): number {
   const v = opts?.[key];
   return typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback;
+}
+
+/** Extra writable roots BB appends to the workspace boundary, if any. */
+function readProviderOptStrings(opts: Record<string, unknown> | undefined, key: string): string[] {
+  const v = opts?.[key];
+  if (!Array.isArray(v)) return [];
+  return v.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
 }
 
 export function buildSystemPrompt(session: LiveThreadSession): string {
@@ -175,10 +196,50 @@ export function buildSystemPrompt(session: LiveThreadSession): string {
   return parts.join("\n\n");
 }
 
-export function promptInputToGatewayUserMessage(
+/** A pasted image URL is downloaded, not described; 5 MiB is the cap. */
+const MAX_IMAGE_URL_BYTES = 5 * 1024 * 1024;
+const IMAGE_URL_TIMEOUT_MS = 15_000;
+
+/**
+ * BB hands over a URL when an image is pasted from the web. The bytes are shared
+ * by both consumers: an image-capable model gets the picture itself, a text-only
+ * model gets a description of it. Any failure (offline, an HTML page, an
+ * oversized body) yields null so the caller can fall back to a text placeholder
+ * instead of failing the turn.
+ */
+async function downloadImageUrl(url: string): Promise<{ bytes: Buffer; mimeType: string } | null> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(IMAGE_URL_TIMEOUT_MS) });
+    if (!response.ok) return null;
+    const contentType = response.headers.get("content-type") ?? "";
+    const mimeType = contentType.split(";")[0]!.trim().toLowerCase();
+    if (!mimeType.startsWith("image/")) return null;
+    const declared = Number(response.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > MAX_IMAGE_URL_BYTES) return null;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.byteLength > MAX_IMAGE_URL_BYTES) return null;
+    return { bytes, mimeType };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchImageUrlPart(
+  url: string,
+): Promise<{ type: "image"; image: string; mimeType: string } | null> {
+  const downloaded = await downloadImageUrl(url);
+  if (!downloaded) return null;
+  return {
+    type: "image",
+    image: `data:${downloaded.mimeType};base64,${downloaded.bytes.toString("base64")}`,
+    mimeType: downloaded.mimeType,
+  };
+}
+
+export async function promptInputToGatewayUserMessageAsync(
   input: readonly PromptInput[],
   imageCapable: boolean,
-): GatewayMessage {
+): Promise<GatewayMessage> {
   const parts: Array<{ type: "text"; text: string } | { type: "image"; image: string; mimeType: string }> = [];
 
   for (const item of input) {
@@ -203,7 +264,8 @@ export function promptInputToGatewayUserMessage(
       }
       parts.push({ type: "text", text: `\n[image path: ${item.path}]` });
     } else if (item.type === "image") {
-      parts.push({ type: "text", text: `\n[image url: ${item.url}]` });
+      const fetched = imageCapable ? await fetchImageUrlPart(item.url) : null;
+      parts.push(fetched ?? { type: "text", text: `\n[image url: ${item.url}]` });
     }
   }
 
@@ -262,7 +324,7 @@ function readVisionModelSetting(
   return fromEnv && fromEnv.trim().length > 0 ? fromEnv.trim() : "same";
 }
 
-async function prepareGatewayUserMessage(args: {
+export async function prepareGatewayUserMessage(args: {
   input: readonly PromptInput[];
   imageCapable: boolean;
   visionModel: DiscoveredModel | null;
@@ -274,7 +336,7 @@ async function prepareGatewayUserMessage(args: {
   signal?: AbortSignal;
 }): Promise<GatewayMessage> {
   if (args.imageCapable || !args.visionModel) {
-    return promptInputToGatewayUserMessage(args.input, args.imageCapable);
+    return await promptInputToGatewayUserMessageAsync(args.input, args.imageCapable);
   }
 
   const textHints = args.input
@@ -284,6 +346,34 @@ async function prepareGatewayUserMessage(args: {
 
   const resolvedParts: PromptInput[] = [];
   for (const item of args.input) {
+    if (item.type === "image") {
+      // A pasted URL carries the same picture a local file would; a text-only
+      // model needs it described rather than referenced.
+      const downloaded = await downloadImageUrl(item.url);
+      if (!downloaded || downloaded.bytes.length > MAX_VISION_IMAGE_BYTES) {
+        resolvedParts.push({ type: "text", text: `\n[image url: ${item.url}]`, mentions: [] });
+        continue;
+      }
+      try {
+        const description = await describeImageWithVisionModel({
+          bytes: downloaded.bytes,
+          mimeType: downloaded.mimeType,
+          sourceLabel: item.url,
+          userHint: textHints || undefined,
+          visionModel: args.visionModel,
+          baseURL: args.baseURL,
+          http1: args.http1,
+          accounts: args.accounts,
+          accountStore: args.accountStore,
+          strategy: args.strategy,
+          signal: args.signal,
+        });
+        resolvedParts.push({ type: "text", text: `\n${description}`, mentions: [] });
+      } catch {
+        resolvedParts.push({ type: "text", text: `\n[image url: ${item.url}]`, mentions: [] });
+      }
+      continue;
+    }
     if (item.type !== "localImage") {
       resolvedParts.push(item);
       continue;
@@ -316,13 +406,13 @@ async function prepareGatewayUserMessage(args: {
       resolvedParts.push(item);
     }
   }
-  return promptInputToGatewayUserMessage(resolvedParts, false);
+  return await promptInputToGatewayUserMessageAsync(resolvedParts, false);
 }
 
 export async function runAgentTurn(args: {
   session: LiveThreadSession;
   input: PromptInput[];
-  options: BridgeExecutionOptions;
+  options: TurnOptions;
   store: ThreadSessionStore;
   toolCallTracker: PendingToolCallTracker;
   emit: EmitDeltasFn;
@@ -363,6 +453,7 @@ export async function runAgentTurn(args: {
   const strategy = readAccountStrategy(pOpts, options.envVars);
   const includeLocalAuth = readIncludeLocalAuth(pOpts, options.envVars);
   const visionModelSetting = readVisionModelSetting(pOpts, options.envVars);
+  const extraWriteRoots = readProviderOptStrings(pOpts, "additionalWorkspaceWriteRoots");
   const accountStore = args.accountStore ?? new AccountStateStore();
   const pool = resolveCommandCodeAccountPool({
     envVars: options.envVars,
@@ -370,6 +461,15 @@ export async function runAgentTurn(args: {
   });
 
   const turnStats = { steps: 0, start: { ...session.totalUsage } };
+
+  /**
+   * BB's turn id, when this turn was started by BB rather than restored, so a
+   * delta can be tied back to the turn that produced it.
+   */
+  const providerTurnIdDelta = (): { providerTurnId?: string } => {
+    const id = session.activeTurnClientRequestId;
+    return typeof id === "string" && id.length > 0 ? { providerTurnId: id } : {};
+  };
 
   const emitTurnEnd = (status: "completed" | "failed" | "interrupted", errorMsg?: string) => {
     logTurnSummary(session, status, turnStats.start, turnStats.steps);
@@ -380,6 +480,13 @@ export async function runAgentTurn(args: {
         status,
         claimIfIdle: true,
         ...(errorMsg ? { error: { message: errorMsg } } : {}),
+        ...providerTurnIdDelta(),
+        // Read here, not at turn start: the count has to match the history the
+        // turn actually left behind, because that is what a fork slices.
+        providerCheckpointId: buildProviderCheckpointId(
+          session.providerThreadId,
+          session.messages.length,
+        ),
       },
     ]);
   };
@@ -388,7 +495,7 @@ export async function runAgentTurn(args: {
     const msg =
       "No active Command Code API key found. Add keys in Settings -> Plugins -> Command Code API or run `cmd login`.";
     emit(session.threadId, [
-      { kind: "turn.open" },
+      { kind: "turn.open", ...providerTurnIdDelta() },
       {
         kind: "provider.error",
         category: "unauthorized",
@@ -401,6 +508,19 @@ export async function runAgentTurn(args: {
     session.activeAbort = null;
     return;
   }
+
+  // Kept across steps so a turn that ends part-way can still close the tool
+  // calls it opened: a stored history with a dangling call is rejected on the
+  // next turn, and would poison any checkpoint fork taken from it.
+  let pendingCalls: Array<{ callId: string; name: string; input: Record<string, unknown> }> = [];
+  const answeredIds = new Set<string>();
+
+  /** Append a result for every call this turn never answered, then flush. */
+  const repairUnansweredToolCalls = () => {
+    const before = session.messages.length;
+    appendUnansweredToolResults(session.messages, pendingCalls, answeredIds);
+    if (session.messages.length !== before) persist();
+  };
 
   try {
     const plans = await ensureAccountPlans({
@@ -419,7 +539,7 @@ export async function runAgentTurn(args: {
     const readFileVisionModel = configuredVisionModel;
 
     emit(session.threadId, [
-      { kind: "turn.open" },
+      { kind: "turn.open", ...providerTurnIdDelta() },
       { kind: "turn.mainRun", state: "running" },
     ]);
 
@@ -502,12 +622,18 @@ export async function runAgentTurn(args: {
         }),
       );
       if (compacted !== session.messages) {
+        // A fresh array is only returned when the trim rewrote the history;
+        // compare by reference so an in-place no-op does not claim a compaction.
+        const changed =
+          compacted.length !== session.messages.length ||
+          compacted.some((message, index) => message !== session.messages[index]);
         session.messages = compacted;
         persist();
+        if (changed) emit(session.threadId, [{ kind: "context.compacted" }]);
       }
 
       let assistantBlocks: GatewayContentBlock[] = [];
-      let pendingCalls: Array<{ callId: string; name: string; input: Record<string, unknown> }> = [];
+      pendingCalls = [];
       let reasoningItemId: string | null = null;
       let reasoningText = "";
       let messageItemId: string | null = null;
@@ -824,6 +950,8 @@ export async function runAgentTurn(args: {
         const toolCtx: ToolRunContext = {
           cwd: session.cwd,
           permissionMode: options.permissionMode,
+          permissionScope: session.options.permissionScope,
+          extraWriteRoots,
           threadId: session.threadId,
           providerThreadId: session.providerThreadId,
           disallowedTools: session.disallowedTools,
@@ -902,6 +1030,7 @@ export async function runAgentTurn(args: {
       }
 
       for (const { call, outcome } of outcomes) {
+        answeredIds.add(call.callId);
         session.messages.push({
           role: "tool",
           content: [
@@ -920,6 +1049,7 @@ export async function runAgentTurn(args: {
       if (outcomes.length > 0) persist();
 
       if (abortController.signal.aborted) {
+        repairUnansweredToolCalls();
         emitTurnEnd("interrupted");
         return;
       }
@@ -938,6 +1068,7 @@ export async function runAgentTurn(args: {
     ]);
     emitTurnEnd("completed");
   } catch (err) {
+    repairUnansweredToolCalls();
     if (abortController.signal.aborted) {
       emitTurnEnd("interrupted");
       return;
