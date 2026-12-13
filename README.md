@@ -79,6 +79,8 @@ When a write or a `bash` working directory falls outside that boundary, the prov
 
 Commands are not sandboxed. Once `bash` starts, the command runs with the host user's permissions and can write outside the workspace, reach the network, or delete anything that user can. The approval covers the command and its working directory as stated to the user, not what the command goes on to do; there is no filesystem or network isolation layer here.
 
+A command that outlives its grace period is moved to the background instead of holding the turn: `bash` returns with the pid and a log path once `providerOptions.autoBackgroundMs` elapses (default 30 s; `BB_CCAPI_AUTO_BACKGROUND_MS` overrides it, and `0` keeps every command in the foreground). `background: true` starts a command detached from the start, which is what a dev server wants. Either way the child keeps writing to its log file and the turn never waits for it, and Stop no longer blocks on a call that never returns. If a turn dies mid-call anyway, the next turn answers every unanswered tool call with an `error-text` result before the first request is built — the gateway rejects a history that leaves one dangling for good.
+
 Checkpoint forks are implemented: every turn boundary carries a `providerCheckpointId` (`ccapi:<providerThreadId>:<messageCount>`), and `thread/fork` slices the stored history at that point. This is what BB's rewind-and-edit uses — rewinding to an earlier message and editing it forks a new thread that starts from the history exactly as it stood at that turn.
 
 ## MCP tools

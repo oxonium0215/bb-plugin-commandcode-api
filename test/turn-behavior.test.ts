@@ -163,6 +163,93 @@ describe("steer during a turn", () => {
   });
 });
 
+describe("abort while a tool is running", () => {
+  it("ends the turn instead of waiting for a tool that never returns", async () => {
+    const dir = makeTempDir();
+    let session: LiveThreadSession | undefined;
+
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.startsWith("/provider/v1/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: [] }));
+        return;
+      }
+      if (req.url !== "/alpha/generate") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          JSON.stringify({
+            type: "tool-call",
+            toolCallId: "call_slow",
+            toolName: "slow",
+            input: { note: "never returns" },
+          }) + "\n",
+        );
+        res.write(JSON.stringify({ type: "finish", finishReason: "tool-calls" }) + "\n");
+        res.end();
+      });
+    });
+    const baseURL = await listen(server);
+
+    try {
+      session = makeSession(dir, baseURL, "thr_abort_tool");
+      session.dynamicTools = [{ name: "slow", description: "Never returns", inputSchema: { type: "object" } }];
+      const deltas: Array<Record<string, unknown>> = [];
+      const t0 = Date.now();
+      await runAgentTurn({
+        session,
+        input: [{ type: "text", text: "run the slow tool", mentions: [] }],
+        options: session.options,
+        store: new ThreadSessionStore(dir),
+        toolCallTracker: {
+          // A tool that ignores the abort is exactly the case that used to pin
+          // the turn: the loop waited for it no matter what Stop did.
+          forwardToolCall: () =>
+            new Promise<{ content: string; isError: boolean }>((resolve) => {
+              const timer = setTimeout(() => resolve({ content: "too late", isError: false }), 5000);
+              timer.unref?.();
+            }),
+          handleToolCallResponse: () => false,
+          resolvePendingToolCalls: () => {},
+        },
+        emit: (_tid, d) => {
+          for (const delta of d as Array<{ kind?: string; key?: { providerItemId?: string } }>) {
+            deltas.push(delta);
+            // Stop arrives as soon as the call is announced and before it returns.
+            if (delta.kind === "item.open" && delta.key?.providerItemId === "tool_call_slow") {
+              session?.activeAbort?.abort();
+            }
+          }
+        },
+        accountStore: new AccountStateStore(join(dir, "account-state.json")),
+      });
+
+      expect(Date.now() - t0).toBeLessThan(3000);
+      const boundaries = deltas.filter((d) => d.kind === "turn.boundary");
+      expect(boundaries).toHaveLength(1);
+      expect(boundaries[0]?.status).toBe("interrupted");
+
+      // The abandoned call is answered, so the history is not dangling.
+      expect(session.messages.at(-1)).toMatchObject({
+        role: "tool",
+        content: [{ toolCallId: "call_slow", output: { type: "error-text" } }],
+      });
+      const result = session.messages.at(-1) as { content: Array<{ output: { value: string } }> };
+      expect(result.content[0]?.output.value).toContain("[Interrupted]");
+
+      // And its late completion must not close an item on the finished turn.
+      expect(deltas.filter((d) => d.kind === "item.close")).toEqual([]);
+    } finally {
+      server.close();
+    }
+  }, 20_000);
+});
+
 describe("a tool that throws", () => {
   it("costs one call, not the whole turn", async () => {
     const dir = makeTempDir();

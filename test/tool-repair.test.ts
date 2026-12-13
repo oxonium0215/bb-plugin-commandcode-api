@@ -3,6 +3,7 @@ import type { GatewayMessage } from "../src/gateway.js";
 import {
   appendUnansweredToolResults,
   buildUnansweredToolResults,
+  repairDanglingToolCalls,
   trimTrailingDanglingToolCalls,
 } from "../src/tool-repair.js";
 
@@ -129,6 +130,111 @@ describe("appendUnansweredToolResults", () => {
     const history: GatewayMessage[] = [];
 
     expect(appendUnansweredToolResults(history, CALLS, new Set())).toEqual([]);
+  });
+});
+
+describe("repairDanglingToolCalls", () => {
+  it("answers a call the history left open, right after it", () => {
+    const history: GatewayMessage[] = [{ role: "user", content: "hi" }, toolCall("call_1", "bash")];
+
+    expect(repairDanglingToolCalls(history)).toBe(1);
+    expect(history).toHaveLength(3);
+    expect(history[2]).toEqual({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "call_1",
+          toolName: "bash",
+          output: { type: "error-text", value: "Interrupted before this call completed." },
+        },
+      ],
+    });
+  });
+
+  it("fills only the unanswered calls and keeps them after the answers that exist", () => {
+    const history: GatewayMessage[] = [
+      { role: "user", content: "hi" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "call_1", toolName: "read_file", input: {} },
+          { type: "tool-call", toolCallId: "call_2", toolName: "bash", input: {} },
+        ],
+      },
+      toolResult("call_1", "read_file"),
+      { role: "user", content: "next" },
+    ];
+
+    expect(repairDanglingToolCalls(history)).toBe(1);
+    expect(history).toHaveLength(5);
+    expect(history[2]).toMatchObject({ role: "tool", content: [{ toolCallId: "call_1" }] });
+    expect(history[3]).toMatchObject({
+      role: "tool",
+      content: [{ toolCallId: "call_2", output: { type: "error-text" } }],
+    });
+    expect(history[4]).toEqual({ role: "user", content: "next" });
+  });
+
+  it("leaves a clean history untouched", () => {
+    const history: GatewayMessage[] = [
+      { role: "user", content: "hi" },
+      toolCall("call_1", "read_file"),
+      toolResult("call_1", "read_file"),
+      { role: "assistant", content: [{ type: "text", text: "done" }] },
+    ];
+    const before = history.length;
+
+    expect(repairDanglingToolCalls(history)).toBe(0);
+    expect(history).toHaveLength(before);
+  });
+
+  it("leaves an empty history alone", () => {
+    const history: GatewayMessage[] = [];
+
+    expect(repairDanglingToolCalls(history)).toBe(0);
+    expect(history).toEqual([]);
+  });
+
+  it("does not answer a call that already has a result further down", () => {
+    const history: GatewayMessage[] = [
+      toolCall("call_1", "read_file"),
+      { role: "assistant", content: [{ type: "text", text: "meanwhile" }] },
+      toolResult("call_1", "read_file"),
+    ];
+
+    expect(repairDanglingToolCalls(history)).toBe(0);
+    expect(history).toHaveLength(3);
+  });
+
+  it("matches a result stored under the sanitized id", () => {
+    const history: GatewayMessage[] = [toolCall("call_1|abc", "read_file"), toolResult("call_1", "read_file")];
+
+    expect(repairDanglingToolCalls(history)).toBe(0);
+    expect(history).toHaveLength(2);
+  });
+
+  it("answers the open calls of several assistant messages", () => {
+    const history: GatewayMessage[] = [
+      { role: "user", content: "go" },
+      toolCall("call_1", "read_file"),
+      { role: "assistant", content: [{ type: "text", text: "reading on" }] },
+      toolCall("call_2", "bash"),
+    ];
+
+    expect(repairDanglingToolCalls(history)).toBe(2);
+    expect(history).toHaveLength(6);
+    expect(history[2]).toMatchObject({ role: "tool", content: [{ toolCallId: "call_1" }] });
+    expect(history[5]).toMatchObject({ role: "tool", content: [{ toolCallId: "call_2" }] });
+  });
+
+  it("uses the supplied reason", () => {
+    const history: GatewayMessage[] = [toolCall("call_1", "bash")];
+
+    expect(repairDanglingToolCalls(history, "The provider was killed mid-call.")).toBe(1);
+    expect(history[1]).toMatchObject({
+      content: [{ output: { type: "error-text", value: "The provider was killed mid-call." } }],
+    });
   });
 });
 

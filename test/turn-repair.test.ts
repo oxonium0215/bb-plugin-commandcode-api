@@ -26,6 +26,7 @@ function toolResultIds(messages: readonly GatewayMessage[]): string[] {
 /** Stands in for the gateway: model discovery plus whatever the test streams. */
 async function startStubGateway(
   reply: (res: ServerResponse) => void,
+  onRequest?: (body: string) => void,
 ): Promise<{ baseURL: string; close: () => void }> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     if (req.url?.startsWith("/provider/v1/models")) {
@@ -38,8 +39,14 @@ async function startStubGateway(
       res.end();
       return;
     }
-    req.resume();
-    req.on("end", () => reply(res));
+    let body = "";
+    req.on("data", (chunk: Buffer) => {
+      body += chunk.toString("utf8");
+    });
+    req.on("end", () => {
+      onRequest?.(body);
+      reply(res);
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as AddressInfo).port;
@@ -153,6 +160,65 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
       expect(existsSync(join(dir, "second.txt"))).toBe(false);
 
       // The repair is persisted with the rest of the history, so a fork sees it.
+      const stored = new ThreadSessionStore(dir).load(session.providerThreadId);
+      expect(stored?.messages).toEqual(session.messages);
+    } finally {
+      gateway.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
+describe("runAgentTurn on a history with an unanswered tool call", () => {
+  it("answers it before the first request so the gateway accepts the turn", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccapi-turn-stale-"));
+    const bodies: string[] = [];
+    const gateway = await startStubGateway(
+      (res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`${JSON.stringify({ type: "text-start" })}\n`);
+        res.write(`${JSON.stringify({ type: "text-delta", text: "carrying on" })}\n`);
+        res.write(`${JSON.stringify({ type: "text-end" })}\n`);
+        res.write(`${JSON.stringify({ type: "finish", finishReason: "stop" })}\n`);
+        res.end();
+      },
+      (body) => bodies.push(body),
+    );
+    const session = makeSession(dir, gateway.baseURL, "thr_turn_stale");
+    // What a turn killed mid-call leaves behind: a call block with no result.
+    session.messages.push(
+      { role: "user", content: "start the server" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "call_stale", toolName: "bash", input: { command: "npm run dev" } },
+        ],
+      },
+    );
+
+    try {
+      await runAgentTurn({
+        session,
+        input: [{ type: "text", text: "what happened?", mentions: [] }],
+        options: session.options,
+        store: new ThreadSessionStore(dir),
+        toolCallTracker,
+        emit: () => {},
+        accountStore: new AccountStateStore(join(dir, "account-state.json")),
+      });
+
+      // The repair has to be on the wire, not just on disk: the gateway rejects
+      // the whole request when a call has no result.
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toContain("call_stale");
+      expect(bodies[0]).toContain("Interrupted before this call completed.");
+
+      expect(session.messages[2]).toMatchObject({
+        role: "tool",
+        content: [{ toolCallId: "call_stale", output: { type: "error-text" } }],
+      });
+      expect(toolResultIds(session.messages)).toEqual(["call_stale"]);
+
       const stored = new ThreadSessionStore(dir).load(session.providerThreadId);
       expect(stored?.messages).toEqual(session.messages);
     } finally {

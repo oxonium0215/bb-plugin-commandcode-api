@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { executeToolCall, type ToolRunContext } from "../src/tools.js";
+import { executeToolCall, resolveAutoBackgroundMs, type ToolRunContext } from "../src/tools.js";
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), "ccapi-tools-"));
@@ -286,6 +287,34 @@ describe("glob", () => {
 
 describe("bash", () => {
   const isWin = process.platform === "win32";
+  /** A command that never exits on either platform. */
+  const forever = isWin
+    // PowerShell needs the call operator to run a quoted executable path.
+    ? `& "${process.execPath}" -e 'setInterval(()=>{},500)'`
+    : `"${process.execPath}" -e 'setInterval(()=>{},500)'`;
+
+  /** No test may leave a detached child behind. */
+  function killPid(pid: number | null): void {
+    if (pid === null || !Number.isFinite(pid) || pid <= 0) return;
+    try {
+      if (isWin) {
+        spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } else {
+        process.kill(-pid, "SIGKILL");
+      }
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
+  function pidOf(output: string): number | null {
+    const raw = /pid=(\d+)/.exec(output)?.[1];
+    return raw === undefined ? null : Number(raw);
+  }
 
   it("reports a non-zero exit code with the command output", async () => {
     const cwd = makeTempDir();
@@ -329,6 +358,132 @@ describe("bash", () => {
     );
     expect(out.output).toContain("Timed out");
   }, 20_000);
+
+  it("returns at once with a pid and a log file when background: true", async () => {
+    const cwd = makeTempDir();
+    let pid: number | null = null;
+    try {
+      const t0 = Date.now();
+      const out = await executeToolCall("bash", { command: forever, background: true }, makeContext(cwd));
+      const elapsed = Date.now() - t0;
+
+      expect(elapsed).toBeLessThan(2000);
+      expect(out.isError).toBe(false);
+      expect(out.output).toContain("Started in the background");
+      pid = pidOf(out.output);
+      const logPath = /log=(.+)/.exec(out.output)?.[1]?.trim();
+      expect(pid).not.toBeNull();
+      expect(logPath).toBeTruthy();
+      expect(existsSync(logPath!)).toBe(true);
+    } finally {
+      killPid(pid);
+    }
+  }, 20_000);
+
+  it("moves a command that outlives autoBackgroundMs to the background", async () => {
+    const cwd = makeTempDir();
+    let pid: number | null = null;
+    try {
+      const t0 = Date.now();
+      const out = await executeToolCall(
+        "bash",
+        { command: forever, timeout_ms: 60_000 },
+        { ...makeContext(cwd), autoBackgroundMs: 1500 },
+      );
+      const elapsed = Date.now() - t0;
+
+      expect(elapsed).toBeLessThan(4000);
+      expect(out.isError).toBe(false);
+      expect(out.output).toContain("moved to the background");
+      expect(out.output).toContain("log=");
+      pid = pidOf(out.output);
+      expect(pid).not.toBeNull();
+    } finally {
+      killPid(pid);
+    }
+  }, 20_000);
+
+  it("keeps filling the log after the command is moved to the background", async () => {
+    const cwd = makeTempDir();
+    const ticker = isWin
+      ? "while ($true) { Write-Output tick; Start-Sleep -Milliseconds 200 }"
+      : "while :; do echo tick; sleep 0.2; done";
+    let pid: number | null = null;
+    try {
+      const out = await executeToolCall(
+        "bash",
+        { command: ticker, timeout_ms: 60_000 },
+        { ...makeContext(cwd), autoBackgroundMs: 400 },
+      );
+      expect(out.output).toContain("moved to the background");
+      pid = pidOf(out.output);
+      const logPath = /log=(.+)/.exec(out.output)?.[1]?.trim() ?? "";
+      expect(logPath).not.toBe("");
+
+      // The pipe has to stay drained once nobody awaits the child: a blocked
+      // pipe would freeze a dev server that never stops printing.
+      const deadline = Date.now() + 5000;
+      let ticks = 0;
+      while (Date.now() < deadline) {
+        if (existsSync(logPath)) ticks = (readFileSync(logPath, "utf8").match(/tick/g) ?? []).length;
+        if (ticks >= 3) break;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 100);
+          timer.unref?.();
+        });
+      }
+      expect(ticks).toBeGreaterThanOrEqual(3);
+    } finally {
+      killPid(pid);
+    }
+  }, 30_000);
+
+  it("keeps the foreground path when the promotion is disabled", async () => {
+    const cwd = makeTempDir();
+    const out = await executeToolCall(
+      "bash",
+      { command: isWin ? "Write-Output done" : "echo done", timeout_ms: 10_000 },
+      { ...makeContext(cwd), autoBackgroundMs: 0 },
+    );
+    expect(out.isError).toBe(false);
+    expect(out.output).toContain("done");
+    expect(out.output).not.toContain("moved to the background");
+  }, 20_000);
+});
+
+describe("resolveAutoBackgroundMs", () => {
+  const env = "BB_CCAPI_AUTO_BACKGROUND_MS";
+
+  function withEnv(value: string | undefined, run: () => void): void {
+    const original = process.env[env];
+    if (value === undefined) delete process.env[env];
+    else process.env[env] = value;
+    try {
+      run();
+    } finally {
+      if (original === undefined) delete process.env[env];
+      else process.env[env] = original;
+    }
+  }
+
+  it("defaults to 30s", () => {
+    withEnv(undefined, () => expect(resolveAutoBackgroundMs()).toBe(30_000));
+  });
+
+  it("prefers an explicit value", () => {
+    withEnv("9000", () => expect(resolveAutoBackgroundMs(1500)).toBe(1500));
+  });
+
+  it("keeps 0 and negatives as 0, which disables the promotion", () => {
+    expect(resolveAutoBackgroundMs(0)).toBe(0);
+    expect(resolveAutoBackgroundMs(-5)).toBe(0);
+  });
+
+  it("falls back to the environment, then to the default", () => {
+    withEnv("2500", () => expect(resolveAutoBackgroundMs()).toBe(2500));
+    withEnv("not-a-number", () => expect(resolveAutoBackgroundMs()).toBe(30_000));
+    withEnv("", () => expect(resolveAutoBackgroundMs()).toBe(30_000));
+  });
 });
 
 describe("dispatch", () => {

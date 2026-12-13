@@ -1,6 +1,17 @@
-import { spawn } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  createWriteStream,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
   createPendingToolCallTracker,
   DeltaItemShape,
@@ -18,7 +29,27 @@ const MAX_READ_BYTES = 48_000;
 const MAX_CMD_OUTPUT_CHARS = 24_000;
 const DEFAULT_READ_LINES = 400;
 const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+const DEFAULT_AUTO_BACKGROUND_MS = 30_000;
+const AUTO_BACKGROUND_ENV = "BB_CCAPI_AUTO_BACKGROUND_MS";
 const SKIP_DIRS = new Set([".git", "node_modules", "target", ".next", ".venv", "__pycache__"]);
+
+/**
+ * How long a `bash` command may run before it is moved to the background, so a
+ * server that never exits cannot pin the turn forever. An explicit setting wins
+ * over the environment, which wins over the default. 0 or negative disables the
+ * promotion.
+ */
+export function resolveAutoBackgroundMs(explicit?: number): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit)) {
+    return explicit > 0 ? Math.floor(explicit) : 0;
+  }
+  const raw = process.env[AUTO_BACKGROUND_ENV];
+  if (raw !== undefined && raw.trim().length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) return parsed > 0 ? Math.floor(parsed) : 0;
+  }
+  return DEFAULT_AUTO_BACKGROUND_MS;
+}
 
 export interface ToolRunContext {
   cwd: string;
@@ -47,6 +78,12 @@ export interface ToolRunContext {
   dynamicTools: readonly DynamicTool[];
   toolCallTracker: PendingToolCallTracker;
   signal: AbortSignal;
+  /**
+   * Milliseconds a `bash` command may run before it is detached into the
+   * background; 0 or less keeps it in the foreground. Unset reads
+   * BB_CCAPI_AUTO_BACKGROUND_MS, then the 30s default.
+   */
+  autoBackgroundMs?: number;
   onOutputDelta?: (text: string) => void;
   analyzeImage?: (args: { path: string; bytes: Buffer; mimeType: string }) => Promise<string>;
 }
@@ -327,13 +364,18 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
   {
     name: "bash",
     description:
-      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available.",
+      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. Start long-running processes such as dev servers with `background: true` instead of letting the turn wait on them.",
     parameters: {
       type: "object",
       properties: {
         command: { type: "string", description: "Shell command to run." },
         cwd: { type: "string", description: "Working directory (default workspace cwd)." },
         timeout_ms: { type: "integer", description: "Timeout in ms (default 120000)." },
+        background: {
+          type: "boolean",
+          description:
+            "Start the command detached and return immediately (pid + log path). Use this for dev servers and anything that does not exit. Without it, a command still running after the auto-background threshold is moved to the background automatically.",
+        },
       },
       required: ["command"],
     },
@@ -757,6 +799,203 @@ function runSubprocess(
   });
 }
 
+interface BashSubprocessResult {
+  code: number | null;
+  output: string;
+  timedOut: boolean;
+  aborted: boolean;
+  spawnError: string;
+  promoted: boolean;
+  pid: number | null;
+  logPath: string | null;
+}
+
+/**
+ * `runSubprocess` plus the escape hatch bash needs: a command that outlives its
+ * grace period is moved to the background instead of being killed, so a server
+ * can keep running after the tool call returns. The pipes stay drained into the
+ * log file: an unread pipe would block the child.
+ */
+function runBashSubprocess(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+  onOutputDelta: ((text: string) => void) | undefined,
+  promotion: { afterMs: number; logPath: string } | null,
+): Promise<BashSubprocessResult> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(command, [...args], {
+      cwd,
+      env: process.env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let spawnError = "";
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let log: ReturnType<typeof createWriteStream> | null = null;
+
+    const killTree = () => {
+      if (!child.pid) return;
+      if (process.platform === "win32") {
+        spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } else {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Ignore kill failure on exited child.
+        }
+      }
+    };
+
+    const combinedOutput = () =>
+      [spawnError, stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join("\n");
+
+    let promoteTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+    timer.unref?.();
+
+    const onAbort = () => {
+      aborted = true;
+      killTree();
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (promoteTimer) clearTimeout(promoteTimer);
+      signal.removeEventListener("abort", onAbort);
+      resolvePromise({
+        code,
+        output: combinedOutput(),
+        timedOut,
+        aborted,
+        spawnError,
+        promoted: false,
+        pid: child.pid ?? null,
+        logPath: null,
+      });
+    };
+
+    // Promote once the grace period is up: stop watching the clock and the turn,
+    // hand the output already collected to the log, and keep the child alive.
+    const promote = () => {
+      if (settled || !promotion) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      const stream = createWriteStream(promotion.logPath, { flags: "a" });
+      stream.on("error", () => {});
+      log = stream;
+      const soFar = combinedOutput();
+      if (soFar) stream.write(`${soFar}\n`);
+      resolvePromise({
+        code: null,
+        output: soFar,
+        timedOut: false,
+        aborted: false,
+        spawnError: "",
+        promoted: true,
+        pid: child.pid ?? null,
+        logPath: promotion.logPath,
+      });
+    };
+
+    if (promotion !== null && promotion.afterMs > 0) {
+      try {
+        mkdirSync(dirname(promotion.logPath), { recursive: true });
+      } catch {
+        // The write stream reports its own failure; the command still runs.
+      }
+      promoteTimer = setTimeout(promote, promotion.afterMs);
+      promoteTimer.unref?.();
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      if (log) {
+        log.write(text);
+        return;
+      }
+      if (stdout.length < 256_000) stdout += text;
+      onOutputDelta?.(text);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      if (log) {
+        log.write(text);
+        return;
+      }
+      if (stderr.length < 256_000) stderr += text;
+      onOutputDelta?.(text);
+    });
+
+    child.on("error", (err) => {
+      spawnError = `Failed to start ${command}: ${err.message}`;
+      finish(1);
+    });
+    child.on("close", (code) => {
+      finish(code);
+      // Flush whatever the backgrounded child wrote last.
+      log?.end();
+    });
+  });
+}
+
+/**
+ * Start a command detached, with stdout and stderr going straight to a log file,
+ * so it survives this call (and the turn) without holding a pipe open.
+ */
+async function startBackgroundShell(
+  command: string,
+  cwd: string,
+  logPath: string,
+): Promise<{ pid: number | null; spawnError: string }> {
+  mkdirSync(dirname(logPath), { recursive: true });
+  const fd = openSync(logPath, "a");
+  const shellExe = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
+  const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
+  let spawnError = "";
+  const child: ChildProcess = (() => {
+    try {
+      return spawn(shellExe, shellArgs, {
+        cwd,
+        env: process.env,
+        windowsHide: true,
+        detached: true,
+        stdio: ["ignore", fd, fd],
+      });
+    } finally {
+      // The child holds its own copy of the descriptor.
+      closeSync(fd);
+    }
+  })();
+  child.on("error", (err) => {
+    spawnError = `Failed to start ${shellExe}: ${err.message}`;
+  });
+  child.unref();
+  // A spawn failure (missing shell, bad cwd) is reported on a later tick, so give
+  // it a moment rather than claiming a pid that never ran.
+  await new Promise<void>((resolveWait) => {
+    const timer = setTimeout(resolveWait, 200);
+    timer.unref?.();
+  });
+  return { pid: child.pid ?? null, spawnError };
+}
+
 async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
   const pattern = asString(args.pattern);
   if (!pattern) {
@@ -911,10 +1150,82 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   const timeoutMs = Math.max(1000, Math.min(600_000, Math.floor(asNumber(args.timeout_ms) ?? DEFAULT_BASH_TIMEOUT_MS)));
   const shellExe = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
   const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
+  const background = asBoolean(args.background) === true;
+  const logPath = join(tmpdir(), "bb-ccapi-bg", `${Date.now()}-${randomBytes(3).toString("hex")}.log`);
+  const readHint = (logFile: string, prefix = "Read the log with: "): string =>
+    `${prefix} Get-Content "${logFile}" -Tail 50   (Windows) / tail -n 50 "${logFile}" (Unix)`;
 
   const t0 = Date.now();
-  const res = await runSubprocess(shellExe, shellArgs, runCwd, timeoutMs, ctx.signal, ctx.onOutputDelta);
+
+  if (background) {
+    const started = await startBackgroundShell(command, runCwd, logPath);
+    const durationMs = Date.now() - t0;
+    const pid = started.pid === null ? "unknown" : String(started.pid);
+    const text = [
+      "Started in the background. It keeps running after this tool returns.",
+      `pid=${pid}`,
+      `log=${logPath}`,
+      "",
+      readHint(logPath),
+      `Stop it with:      taskkill /PID ${pid} /T /F          (Windows) / kill ${pid}              (Unix)`,
+    ].join("\n");
+    return {
+      output: started.spawnError ? `${started.spawnError}\n${text}` : text,
+      // A shell that never started is a failed call, not a running job.
+      isError: started.spawnError.length > 0,
+      readOnly: false,
+      uiItem: {
+        type: "command",
+        command,
+        cwd: runCwd,
+        exitCode: started.spawnError.length > 0 ? 1 : 0,
+        durationMs,
+        aggregatedOutput: text,
+      },
+    };
+  }
+
+  // A command that outlives the grace period is detached instead of blocking the
+  // turn: this is what lets a dev server start and still answer the tool call.
+  const promoteAfterMs = resolveAutoBackgroundMs(ctx.autoBackgroundMs);
+  const res = await runBashSubprocess(
+    shellExe,
+    shellArgs,
+    runCwd,
+    timeoutMs,
+    ctx.signal,
+    ctx.onOutputDelta,
+    promoteAfterMs > 0 ? { afterMs: promoteAfterMs, logPath } : null,
+  );
   const durationMs = Date.now() - t0;
+
+  if (res.promoted) {
+    const pid = res.pid === null ? "unknown" : String(res.pid);
+    const log = res.logPath ?? logPath;
+    const seconds = Number((promoteAfterMs / 1000).toFixed(1));
+    const lines = [
+      `[Still running after ${seconds}s — moved to the background]`,
+      `pid=${pid}`,
+      `log=${log}`,
+    ];
+    if (res.output) lines.push("", "Output so far:", truncateText(res.output, MAX_CMD_OUTPUT_CHARS));
+    lines.push("", readHint(log, "Read more with:"));
+    const text = lines.join("\n");
+    return {
+      output: text,
+      isError: false,
+      readOnly: false,
+      uiItem: {
+        type: "command",
+        command,
+        cwd: runCwd,
+        exitCode: 0,
+        durationMs,
+        aggregatedOutput: text,
+      },
+    };
+  }
+
   const exitCode = res.code ?? (res.timedOut || res.aborted || res.spawnError ? 1 : 0);
   const body = res.timedOut
     ? `[Timed out after ${timeoutMs}ms]\n${res.output}`

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type {
   BridgeExecutionOptions,
+  DeltaItemShape,
   DynamicTool,
   PromptInput,
   ThreadDelta,
@@ -49,11 +50,12 @@ import {
   buildToolDefinitions,
   executeToolCall,
   isReadOnlyToolName,
+  resolveAutoBackgroundMs,
   type PendingToolCallTracker,
   type ToolExecutionOutcome,
   type ToolRunContext,
 } from "./tools.js";
-import { appendUnansweredToolResults } from "./tool-repair.js";
+import { appendUnansweredToolResults, repairDanglingToolCalls } from "./tool-repair.js";
 import {
   describeImageWithVisionModel,
   inferImageMimeType,
@@ -170,6 +172,18 @@ function readProviderOptBool(opts: Record<string, unknown> | undefined, key: str
 function readProviderOptNumber(opts: Record<string, unknown> | undefined, key: string, fallback: number): number {
   const v = opts?.[key];
   return typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback;
+}
+
+/**
+ * Unlike `readProviderOptNumber`, keeps 0 and negative values: `autoBackgroundMs: 0`
+ * is how a thread turns the bash promotion off.
+ */
+function readProviderOptNumberRaw(
+  opts: Record<string, unknown> | undefined,
+  key: string,
+): number | undefined {
+  const v = opts?.[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
 /** Extra writable roots BB appends to the workspace boundary, if any. */
@@ -504,6 +518,8 @@ export async function runAgentTurn(args: {
   const includeLocalAuth = readIncludeLocalAuth(pOpts, options.envVars);
   const visionModelSetting = readVisionModelSetting(pOpts, options.envVars);
   const extraWriteRoots = readProviderOptStrings(pOpts, "additionalWorkspaceWriteRoots");
+  // Resolved once per turn: env and default only apply when the thread sets nothing.
+  const autoBackgroundMs = resolveAutoBackgroundMs(readProviderOptNumberRaw(pOpts, "autoBackgroundMs"));
   const accountStore = args.accountStore ?? new AccountStateStore();
   const pool = resolveCommandCodeAccountPool({
     envVars: options.envVars,
@@ -570,6 +586,17 @@ export async function runAgentTurn(args: {
     appendUnansweredToolResults(session.messages, pendingCalls, answeredIds);
     if (session.messages.length !== before) persist();
   };
+
+  // A history left with an unanswered tool-call (an interrupted turn, a killed
+  // provider) makes the gateway reject every later turn, so repair it before
+  // the first request of this turn is built.
+  const repairedDangling = repairDanglingToolCalls(session.messages);
+  if (repairedDangling > 0) {
+    logWarn(
+      `repaired ${repairedDangling} unanswered tool call(s) in ${session.providerThreadId}`,
+    );
+    persist();
+  }
 
   try {
     const plans = await ensureAccountPlans({
@@ -998,7 +1025,41 @@ export async function runAgentTurn(args: {
         return;
       }
 
+      /** The item BB shows while the call runs; the close replaces it with the outcome. */
+      const buildToolItem = (call: { name: string; input: Record<string, unknown> }): DeltaItemShape =>
+        call.name === "bash"
+          ? ({
+              type: "command" as const,
+              command: String(call.input.command ?? ""),
+              cwd: session.cwd,
+            })
+          : call.name === "read_file"
+            ? ({ type: "fileRead" as const, path: String(call.input.path ?? "") })
+            : call.name === "grep" || call.name === "glob"
+              ? ({
+                  type: "search" as const,
+                  mode: call.name === "glob" ? ("path" as const) : ("content" as const),
+                  query: String(call.input.pattern ?? ""),
+                })
+              : call.name === "write_file" || call.name === "edit_file"
+                ? ({
+                    type: "fileChange" as const,
+                    changes: [{ path: String(call.input.path ?? ""), kind: "update" as const }],
+                  })
+                : ({ type: "tool" as const, tool: call.name, args: call.input });
+
       const usedToolItemIds = new Map<string, number>();
+      // Calls this turn stopped waiting for: they keep running, but the turn has
+      // already closed their items and must not close them a second time.
+      const abandoned = new Set<string>();
+
+      const interruptedOutcome = (call: { callId: string; name: string; input: Record<string, unknown> }) => ({
+        output: "[Interrupted] The turn was stopped before this tool finished.",
+        isError: true,
+        readOnly: isReadOnlyToolName(call.name),
+        uiItem: buildToolItem(call),
+      });
+
       const runOneCall = async (call: { callId: string; name: string; input: Record<string, unknown> }) => {
         // BB keys items by provider id, so two calls that arrive without an id
         // (or with a repeated one) must not collapse into a single item.
@@ -1009,27 +1070,7 @@ export async function runAgentTurn(args: {
         } else {
           usedToolItemIds.set(itemId, 0);
         }
-        const initialItem =
-          call.name === "bash"
-            ? ({
-                type: "command" as const,
-                command: String(call.input.command ?? ""),
-                cwd: session.cwd,
-              })
-            : call.name === "read_file"
-              ? ({ type: "fileRead" as const, path: String(call.input.path ?? "") })
-              : call.name === "grep" || call.name === "glob"
-                ? ({
-                    type: "search" as const,
-                    mode: call.name === "glob" ? ("path" as const) : ("content" as const),
-                    query: String(call.input.pattern ?? ""),
-                  })
-                : call.name === "write_file" || call.name === "edit_file"
-                  ? ({
-                      type: "fileChange" as const,
-                      changes: [{ path: String(call.input.path ?? ""), kind: "update" as const }],
-                    })
-                  : ({ type: "tool" as const, tool: call.name, args: call.input });
+        const initialItem = buildToolItem(call);
 
         emit(session.threadId, [
           { kind: "item.open", key: { providerItemId: itemId }, item: initialItem },
@@ -1088,6 +1129,7 @@ export async function runAgentTurn(args: {
           dynamicTools: session.dynamicTools,
           toolCallTracker,
           signal: abortController.signal,
+          autoBackgroundMs,
           ...(readFileVisionModel
             ? {
                 analyzeImage: ({ path: imgPath, bytes, mimeType }) =>
@@ -1123,21 +1165,57 @@ export async function runAgentTurn(args: {
 
         const outcome = await runToolSafely(call.name, call.input, toolCtx);
 
-        emit(session.threadId, [
-          {
-            kind: "item.close",
-            key: { providerItemId: itemId },
-            status: abortController.signal.aborted
-              ? "interrupted"
-              : outcome.isError
-                ? "failed"
-                : "completed",
-            item: outcome.uiItem,
-            resultText: outcome.output,
-          },
-        ]);
+        // The turn may already have ended on the abort path; a late close would
+        // land on a finished turn.
+        if (!abandoned.has(call.callId)) {
+          emit(session.threadId, [
+            {
+              kind: "item.close",
+              key: { providerItemId: itemId },
+              status: abortController.signal.aborted
+                ? "interrupted"
+                : outcome.isError
+                  ? "failed"
+                  : "completed",
+              item: outcome.uiItem,
+              resultText: outcome.output,
+            },
+          ]);
+        }
 
         return { call, outcome };
+      };
+
+      /**
+       * A tool that never returns used to pin the loop: the turn stayed "running"
+       * long after Stop. Race every call against the abort signal so the loop
+       * always advances, and answer the abandoned call with an interrupted result.
+       */
+      const runOneCallUnlessAborted = async (call: {
+        callId: string;
+        name: string;
+        input: Record<string, unknown>;
+      }) => {
+        if (abortController.signal.aborted) {
+          abandoned.add(call.callId);
+          return { call, outcome: interruptedOutcome(call) };
+        }
+        let onAbort: (() => void) | undefined;
+        const aborted = new Promise<"aborted">((resolve) => {
+          onAbort = () => resolve("aborted");
+          abortController.signal.addEventListener("abort", onAbort, { once: true });
+        });
+        try {
+          const running = runOneCall(call);
+          // The abandoned call may still reject later; keep that off the turn.
+          running.catch(() => {});
+          const raced = await Promise.race([running, aborted]);
+          if (raced !== "aborted") return raced;
+          abandoned.add(call.callId);
+          return { call, outcome: interruptedOutcome(call) };
+        } finally {
+          if (onAbort) abortController.signal.removeEventListener("abort", onAbort);
+        }
       };
 
       // Run consecutive read-only tool calls concurrently; serialize state-mutating calls.
@@ -1151,10 +1229,10 @@ export async function runAgentTurn(args: {
             batch.push(pendingCalls[idx]!);
             idx += 1;
           }
-          const batchResults = await Promise.all(batch.map((c) => runOneCall(c)));
+          const batchResults = await Promise.all(batch.map((c) => runOneCallUnlessAborted(c)));
           outcomes.push(...batchResults);
         } else {
-          outcomes.push(await runOneCall(pendingCalls[idx]!));
+          outcomes.push(await runOneCallUnlessAborted(pendingCalls[idx]!));
           idx += 1;
         }
       }

@@ -71,6 +71,71 @@ export function appendUnansweredToolResults(
 }
 
 /**
+ * Insert an error placeholder for every assistant tool-call that has no result
+ * in the retained history. A history with an unanswered call is rejected by the
+ * gateway on every later turn, so the repair has to run before the next request
+ * is built. Mutates `messages` in place; returns how many placeholders it added.
+ */
+export function repairDanglingToolCalls(messages: GatewayMessage[], reason?: string): number {
+  const value = reason ?? "Interrupted before this call completed.";
+
+  // A result stored anywhere in the history already answers its call, even when
+  // it sits far from the assistant message that opened it. Inserting a second
+  // one would answer the same id twice, so every id found is treated as closed.
+  const answered = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "tool") continue;
+    for (const part of message.content) answered.add(sanitizeToolCallId(part.toolCallId));
+  }
+
+  let inserted = 0;
+  let index = 0;
+  while (index < messages.length) {
+    const message = messages[index]!;
+    if (message.role !== "assistant") {
+      index += 1;
+      continue;
+    }
+
+    const calls: ToolCallRef[] = [];
+    for (const part of message.content) {
+      if (part.type !== "tool-call") continue;
+      calls.push({ callId: sanitizeToolCallId(part.toolCallId), name: part.toolName });
+    }
+    if (calls.length === 0) {
+      index += 1;
+      continue;
+    }
+
+    // This message's own results are the consecutive `tool` rows right after it;
+    // anything further down already counts through `answered`.
+    const answeredHere = new Set<string>();
+    let end = index + 1;
+    while (end < messages.length) {
+      const row = messages[end]!;
+      if (row.role !== "tool") break;
+      for (const part of row.content) answeredHere.add(sanitizeToolCallId(part.toolCallId));
+      end += 1;
+    }
+
+    const open = calls.filter((call) => !answeredHere.has(call.callId) && !answered.has(call.callId));
+    if (open.length === 0) {
+      index = end;
+      continue;
+    }
+
+    const placeholders = buildUnansweredToolResults(open, new Set(), value);
+    for (const call of open) answered.add(call.callId);
+    // Right after the assistant message and the results it already has, so the
+    // gateway sees each call answered before the next assistant turn.
+    messages.splice(end, 0, ...placeholders);
+    inserted += placeholders.length;
+    index = end + placeholders.length;
+  }
+  return inserted;
+}
+
+/**
  * Drop trailing messages that leave a tool-call unanswered: trailing `tool` rows
  * first, then the assistant message that carried the calls. A history ending in
  * an assistant text message or a user message is returned unchanged.
