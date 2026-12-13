@@ -2,8 +2,16 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
-import { executeToolCall, resolveAutoBackgroundMs, type ToolRunContext } from "../src/tools.js";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  bbSupportsTerminalJob,
+  executeToolCall,
+  resetBbCliProbeForTests,
+  resolveAutoBackgroundMs,
+  resolveBackgroundTarget,
+  setBbCliRunnerForTests,
+  type ToolRunContext,
+} from "../src/tools.js";
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), "ccapi-tools-"));
@@ -483,6 +491,138 @@ describe("resolveAutoBackgroundMs", () => {
     withEnv("2500", () => expect(resolveAutoBackgroundMs()).toBe(2500));
     withEnv("not-a-number", () => expect(resolveAutoBackgroundMs()).toBe(30_000));
     withEnv("", () => expect(resolveAutoBackgroundMs()).toBe(30_000));
+  });
+});
+
+describe("resolveBackgroundTarget", () => {
+  const resolve = (requested: unknown, jobAvailable: boolean, platform: NodeJS.Platform = "linux") =>
+    resolveBackgroundTarget({ requested, platform, jobAvailable });
+
+  it("treats an omitted or false flag as foreground", () => {
+    expect(resolve(undefined, true)).toEqual({ target: "foreground" });
+    expect(resolve(null, true)).toEqual({ target: "foreground" });
+    expect(resolve(false, true)).toEqual({ target: "foreground" });
+    expect(resolve(false, false)).toEqual({ target: "foreground" });
+  });
+
+  it("tracks background: true when bb can track it, and detaches otherwise", () => {
+    expect(resolve(true, true)).toEqual({ target: "job" });
+    expect(resolve(true, false)).toEqual({ target: "detached" });
+  });
+
+  it("errors when a job is demanded and bb cannot run one", () => {
+    const res = resolve("job", false);
+    expect("error" in res).toBe(true);
+    if (!("error" in res)) return;
+    expect(res.error).toContain("terminal-job is not available");
+    expect(res.error).toContain('background: "detached"');
+  });
+
+  it("keeps an explicit job request when it is available", () => {
+    expect(resolve("job", true)).toEqual({ target: "job" });
+  });
+
+  it("honours an explicit detached request either way", () => {
+    expect(resolve("detached", true)).toEqual({ target: "detached" });
+    expect(resolve("detached", false)).toEqual({ target: "detached" });
+  });
+
+  it("rejects anything else", () => {
+    for (const bad of ["yes", "", 1, 0, {}]) {
+      const res = resolve(bad, true);
+      expect("error" in res).toBe(true);
+      if ("error" in res) expect(res.error).toContain("background must be");
+    }
+  });
+
+  it("does not promise a job on a platform terminal-job cannot target", () => {
+    expect(resolve(true, false, "win32")).toEqual({ target: "detached" });
+    const res = resolve("job", false, "win32");
+    expect("error" in res).toBe(true);
+    if ("error" in res) expect(res.error).toContain("does not support Windows");
+  });
+});
+
+describe("bash terminal jobs", () => {
+  type CliCall = { stdout: string; stderr: string };
+
+  /** Answers the capability probe, then hands the run call to `onRun`. */
+  function installFakeCli(onRun: (args: string[]) => Promise<CliCall>): string[][] {
+    const calls: string[][] = [];
+    setBbCliRunnerForTests(async (args) => {
+      calls.push(args);
+      if (args[0] === "terminal-job" && args[1] === "--help") {
+        return { stdout: "Usage: bb terminal-job <run|show|list>\n  bb terminal-job run --title ...", stderr: "" };
+      }
+      return onRun(args);
+    });
+    return calls;
+  }
+
+  afterEach(() => {
+    resetBbCliProbeForTests();
+  });
+
+  it("reports the tracked job and terminal ids bb returns", async () => {
+    const calls = installFakeCli(async () => ({ stdout: '{"jobId":"job_1","terminalId":"term_1"}', stderr: "" }));
+    const out = await executeToolCall("bash", { command: "echo hi", background: "job" }, makeContext(makeTempDir()));
+
+    expect(out.isError).toBe(false);
+    expect(out.output).toContain("tracked bb terminal job");
+    expect(out.output).toContain("job=job_1");
+    expect(out.output).toContain("terminal=term_1");
+    expect(out.output).toContain("bb terminal-job show job_1 --json");
+    expect(out.output).toContain("bb terminal output term_1 --plain");
+    expect(out.uiItem).toMatchObject({ type: "command", exitCode: 0 });
+
+    // The command travels as argv after `--`, never as a shell string.
+    const run = calls.find((call) => call[0] === "terminal-job" && call[1] === "run");
+    expect(run).toBeDefined();
+    expect(run).toContain("--notify-thread");
+    expect(run).toContain("--artifact-root");
+    expect(run?.at(-3)).toBe("/bin/bash");
+    expect(run?.at(-2)).toBe("-lc");
+    expect(run?.at(-1)).toContain("&& echo hi");
+  });
+
+  it("shows the raw output when bb prints no JSON", async () => {
+    installFakeCli(async () => ({ stdout: "not json at all", stderr: "" }));
+    const out = await executeToolCall("bash", { command: "echo hi", background: "job" }, makeContext(makeTempDir()));
+
+    expect(out.isError).toBe(false);
+    expect(out.output).toContain("raw output");
+    expect(out.output).toContain("not json at all");
+  });
+
+  it("fails the call when the CLI itself cannot run", async () => {
+    installFakeCli(async () => {
+      throw new Error("spawn bb ENOENT");
+    });
+    const out = await executeToolCall("bash", { command: "echo hi", background: "job" }, makeContext(makeTempDir()));
+
+    expect(out.isError).toBe(true);
+    expect(out.output).toContain("spawn bb ENOENT");
+    expect(out.uiItem).toMatchObject({ type: "command", exitCode: 1 });
+  });
+
+  it("rejects an unknown background value without probing for terminal-job", async () => {
+    const calls = installFakeCli(async () => ({ stdout: "", stderr: "" }));
+    const out = await executeToolCall("bash", { command: "echo hi", background: "yes" }, makeContext(makeTempDir()));
+
+    expect(out.isError).toBe(true);
+    expect(out.output).toContain('background must be true, false, "job", or "detached"');
+    expect(calls).toHaveLength(0);
+  });
+
+  it.skipIf(process.platform !== "win32")("never probes terminal-job on Windows", async () => {
+    let calls = 0;
+    setBbCliRunnerForTests(async () => {
+      calls += 1;
+      return { stdout: "terminal-job run", stderr: "" };
+    });
+
+    expect(await bbSupportsTerminalJob()).toBe(false);
+    expect(calls).toBe(0);
   });
 });
 

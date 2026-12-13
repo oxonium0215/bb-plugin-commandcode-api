@@ -31,6 +31,12 @@ const DEFAULT_READ_LINES = 400;
 const DEFAULT_BASH_TIMEOUT_MS = 120_000;
 const DEFAULT_AUTO_BACKGROUND_MS = 30_000;
 const AUTO_BACKGROUND_ENV = "BB_CCAPI_AUTO_BACKGROUND_MS";
+/** `bb terminal-job --help` is a capability check, not work: keep it short. */
+const BB_TERMINAL_JOB_PROBE_MS = 5_000;
+/** Starting a job only enqueues it, but the CLI is a node process on a cold start. */
+const BB_TERMINAL_JOB_RUN_MS = 20_000;
+const BB_TERMINAL_JOB_TITLE_CHARS = 60;
+const BB_TERMINAL_JOB_FALLBACK_DIR = "bb-ccapi-terminal-jobs";
 const SKIP_DIRS = new Set([".git", "node_modules", "target", ".next", ".venv", "__pycache__"]);
 
 /**
@@ -49,6 +55,41 @@ export function resolveAutoBackgroundMs(explicit?: number): number {
     if (Number.isFinite(parsed)) return parsed > 0 ? Math.floor(parsed) : 0;
   }
   return DEFAULT_AUTO_BACKGROUND_MS;
+}
+
+export type BackgroundTarget = "foreground" | "job" | "detached";
+export type BackgroundResolution = { target: BackgroundTarget } | { error: string };
+
+/**
+ * `background` decides where the command runs: foreground (the turn waits, and
+ * the auto-background threshold applies), a bb terminal job (tracked, with a
+ * completion message), or a detached process with a log file.
+ */
+export function resolveBackgroundTarget(input: {
+  requested: unknown;
+  platform: NodeJS.Platform;
+  jobAvailable: boolean;
+}): BackgroundResolution {
+  const { requested, jobAvailable, platform } = input;
+  if (requested === undefined || requested === null || requested === false) {
+    return { target: "foreground" };
+  }
+  if (requested === true) {
+    // A dev server wants to be tracked when bb can do it, detached otherwise.
+    return { target: jobAvailable ? "job" : "detached" };
+  }
+  if (requested === "job") {
+    if (jobAvailable) return { target: "job" };
+    const reason =
+      platform === "win32"
+        ? "the terminal-jobs plugin does not support Windows targets"
+        : "the bb CLI has no terminal-job command";
+    return { error: `bb terminal-job is not available here (${reason}); use background: "detached".` };
+  }
+  if (requested === "detached") {
+    return { target: "detached" };
+  }
+  return { error: 'background must be true, false, "job", or "detached".' };
 }
 
 export interface ToolRunContext {
@@ -364,7 +405,7 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
   {
     name: "bash",
     description:
-      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. Start long-running processes such as dev servers with `background: true` instead of letting the turn wait on them.",
+      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. Start long-running processes such as dev servers with `background: true` instead of letting the turn wait on them: bb tracks the command as a terminal job when it can, and posts a completion message to this thread when the job exits.",
     parameters: {
       type: "object",
       properties: {
@@ -372,9 +413,11 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
         cwd: { type: "string", description: "Working directory (default workspace cwd)." },
         timeout_ms: { type: "integer", description: "Timeout in ms (default 120000)." },
         background: {
-          type: "boolean",
+          // anyOf rather than a union `type` array: the Responses backend is
+          // stricter than JSON Schema here, and the other tools all use anyOf.
+          anyOf: [{ type: "boolean" }, { type: "string", enum: ["job", "detached"] }],
           description:
-            "Start the command detached and return immediately (pid + log path). Use this for dev servers and anything that does not exit. Without it, a command still running after the auto-background threshold is moved to the background automatically.",
+            'true starts the command tracked when bb can track it (terminal-job) and detached otherwise; "job" requires a tracked job; "detached" always uses a detached process with a log file. Omit it for foreground execution, which moves to the background after the auto-background threshold.',
         },
       },
       required: ["command"],
@@ -955,6 +998,263 @@ function runBashSubprocess(
   });
 }
 
+interface BbCliRunResult {
+  stdout: string;
+  stderr: string;
+}
+
+type BbCliRunner = (args: string[], timeoutMs: number) => Promise<BbCliRunResult>;
+
+/** The bb CLI to call: an explicit override, then BB's own path, then PATH. */
+function resolveBbBinary(): string {
+  const explicit = process.env.BB_CCAPI_BB_BIN ?? process.env.BB_CLI;
+  return explicit !== undefined && explicit.trim().length > 0 ? explicit.trim() : "bb";
+}
+
+/**
+ * Runs bb as an argv array (never through a shell) and collects its output. The
+ * exit code is not surfaced on purpose: bb can fail an assertion after a clean
+ * run and still exit non-zero, so every caller reads the payload instead.
+ */
+const defaultBbCliRunner: BbCliRunner = (args, timeoutMs) =>
+  new Promise<BbCliRunResult>((settle) => {
+    let stdout = "";
+    let stderr = "";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      settle({ stdout, stderr });
+    };
+    let child: ChildProcess;
+    try {
+      child = spawn(resolveBbBinary(), [...args], {
+        env: process.env,
+        windowsHide: true,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      // Report as "no output": the caller turns that into its fallback.
+      settle({ stdout: "", stderr: "" });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already gone.
+      }
+      finish();
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < 256_000) stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 256_000) stderr += chunk.toString("utf8");
+    });
+    child.on("error", () => finish());
+    child.on("close", () => {
+      clearTimeout(timer);
+      finish();
+    });
+  });
+
+let bbCliRunner: BbCliRunner = defaultBbCliRunner;
+/** Set only by the test hook, so a fake CLI can stand in for a POSIX host. */
+let bbCliRunnerOverridden = false;
+/** Cached so a turn pays for the capability check at most once per process. */
+let terminalJobProbe: Promise<boolean> | null = null;
+
+/** Test-only hook: route the terminal-job CLI calls through `fn`. */
+export function setBbCliRunnerForTests(fn: BbCliRunner): void {
+  bbCliRunner = fn;
+  bbCliRunnerOverridden = true;
+  terminalJobProbe = null;
+}
+
+/** Test-only hook: forget the cached probe and restore the real CLI runner. */
+export function resetBbCliProbeForTests(): void {
+  bbCliRunner = defaultBbCliRunner;
+  bbCliRunnerOverridden = false;
+  terminalJobProbe = null;
+}
+
+/** Asks the CLI once whether it has `terminal-job run`; failures read as no. */
+function probeTerminalJob(): Promise<boolean> {
+  if (terminalJobProbe === null) {
+    terminalJobProbe = (async () => {
+      try {
+        const res = await bbCliRunner(["terminal-job", "--help"], BB_TERMINAL_JOB_PROBE_MS);
+        // Help text lands on stdout; accept stderr too, in case a version splits it.
+        return `${res.stdout}\n${res.stderr}`.includes("terminal-job run");
+      } catch {
+        // No CLI, a timeout, or a runner that threw: treat as unsupported.
+        return false;
+      }
+    })();
+  }
+  return terminalJobProbe;
+}
+
+/**
+ * Whether this host can hand a command to `bb terminal-job`. Windows is out
+ * without asking: the plugin refuses win32 targets and a POSIX artifact root,
+ * so a probe there can only waste five seconds.
+ */
+export async function bbSupportsTerminalJob(): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  return probeTerminalJob();
+}
+
+/**
+ * What `bash` asks before choosing a job target. Outside Windows that is simply
+ * the CLI probe. On Windows it stays no too, unless a test installed its own
+ * runner: that runner stands in for a host where terminal-job does exist, and
+ * the job paths would otherwise be unreachable off POSIX.
+ */
+async function terminalJobAvailable(): Promise<boolean> {
+  if (process.platform !== "win32") return bbSupportsTerminalJob();
+  return bbCliRunnerOverridden ? probeTerminalJob() : false;
+}
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function pickNonEmptyString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return null;
+}
+
+/**
+ * bb can print warnings around its `--json` payload (and exits non-zero after a
+ * clean run), so read the widest `{...}` block and treat a parse failure as "no
+ * id" rather than an error: the raw text still tells the model what happened.
+ */
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    return asRecord(JSON.parse(raw.slice(start, end + 1)) as unknown);
+  } catch {
+    return null;
+  }
+}
+
+/** A single-quoted POSIX argument; an embedded quote closes and reopens it. */
+function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** `bash: ` plus the first 60 characters of the command, reduced to safe glyphs. */
+function terminalJobTitle(command: string): string {
+  const head = command.slice(0, BB_TERMINAL_JOB_TITLE_CHARS).replace(/[\r\n]+/g, " ");
+  const cleaned = head.replace(/[^A-Za-z0-9 .:_\/\\-]/g, "-").trim();
+  return cleaned.length > 0 ? `bash: ${cleaned}` : "bash";
+}
+
+function terminalJobArtifactRoot(): string {
+  const storage = process.env.BB_THREAD_STORAGE;
+  return storage !== undefined && storage.trim().length > 0
+    ? join(storage.trim(), "terminal-jobs")
+    : join(tmpdir(), BB_TERMINAL_JOB_FALLBACK_DIR);
+}
+
+interface TerminalJobStart {
+  output: string;
+  isError: boolean;
+  title: string;
+  durationMs: number;
+}
+
+/**
+ * Hand the command to `bb terminal-job run` so bb owns it from the start: the
+ * output goes to the thread's artifact root and bb posts a completion message to
+ * the thread when the job exits. Only the `--json` payload decides success — a
+ * missing job id is a degraded start, not a failed call.
+ */
+async function startTerminalJob(command: string, cwd: string, ctx: ToolRunContext): Promise<TerminalJobStart> {
+  const t0 = Date.now();
+  const title = terminalJobTitle(command);
+  const artifactRoot = terminalJobArtifactRoot();
+  try {
+    mkdirSync(artifactRoot, { recursive: true });
+  } catch {
+    // The CLI creates its own tree; a failure here only costs the fallback root.
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let cliError = "";
+  try {
+    const res = await bbCliRunner(
+      [
+        "terminal-job",
+        "run",
+        "--title",
+        title,
+        "--thread",
+        ctx.threadId,
+        "--notify-thread",
+        ctx.threadId,
+        "--artifact-root",
+        artifactRoot,
+        "--json",
+        "--",
+        "/bin/bash",
+        "-lc",
+        `cd ${shellSingleQuote(cwd)} && ${command}`,
+      ],
+      BB_TERMINAL_JOB_RUN_MS,
+    );
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } catch (err) {
+    cliError = err instanceof Error ? err.message : String(err);
+  }
+  const durationMs = Date.now() - t0;
+
+  if (cliError !== "") {
+    return { output: `Failed to start a bb terminal job: ${cliError}`, isError: true, title, durationMs };
+  }
+
+  const parsed = extractJsonObject(stdout);
+  const jobRecord = asRecord(parsed?.job);
+  const terminalRecord = asRecord(parsed?.terminal);
+  const jobId = pickNonEmptyString(parsed?.jobId, jobRecord?.id, parsed?.id);
+  const terminalId = pickNonEmptyString(parsed?.terminalId, terminalRecord?.id, parsed?.terminal);
+  const logPath = pickNonEmptyString(parsed?.logPath, parsed?.log) ?? artifactRoot;
+
+  if (jobId === null) {
+    const raw = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") || "(no output)";
+    return {
+      output: `bb did not report a job id; raw output:\n${truncateText(raw, 2000)}`,
+      isError: false,
+      title,
+      durationMs,
+    };
+  }
+
+  const terminal = terminalId ?? "unknown";
+  const lines = [
+    "Started as a tracked bb terminal job. The command keeps running after this tool returns, and bb posts a completion message to this thread when it exits.",
+    `title=${title}`,
+    `job=${jobId}`,
+    `terminal=${terminal}`,
+    `log=${logPath}`,
+    "",
+    `inspect: bb terminal-job show ${jobId} --json`,
+    `output:  bb terminal output ${terminal} --plain --tail-bytes 4000`,
+    `stop:    bb terminal stop ${terminal}`,
+  ];
+  return { output: lines.join("\n"), isError: false, title, durationMs };
+}
+
 /**
  * Start a command detached, with stdout and stderr going straight to a log file,
  * so it survives this call (and the turn) without holding a pipe open.
@@ -1150,14 +1450,47 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   const timeoutMs = Math.max(1000, Math.min(600_000, Math.floor(asNumber(args.timeout_ms) ?? DEFAULT_BASH_TIMEOUT_MS)));
   const shellExe = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
   const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
-  const background = asBoolean(args.background) === true;
   const logPath = join(tmpdir(), "bb-ccapi-bg", `${Date.now()}-${randomBytes(3).toString("hex")}.log`);
   const readHint = (logFile: string, prefix = "Read the log with: "): string =>
     `${prefix} Get-Content "${logFile}" -Tail 50   (Windows) / tail -n 50 "${logFile}" (Unix)`;
 
   const t0 = Date.now();
 
-  if (background) {
+  // The capability check costs a bb spawn, so only ask when the answer can
+  // change the outcome: an omission or `false` never runs a job.
+  const resolution = resolveBackgroundTarget({
+    requested: args.background,
+    platform: process.platform,
+    jobAvailable:
+      args.background === true || args.background === "job" ? await terminalJobAvailable() : false,
+  });
+  if ("error" in resolution) {
+    return {
+      output: resolution.error,
+      isError: true,
+      readOnly: false,
+      uiItem: { type: "command", command, cwd: runCwd, exitCode: 1 },
+    };
+  }
+
+  if (resolution.target === "job") {
+    const started = await startTerminalJob(command, runCwd, ctx);
+    return {
+      output: started.output,
+      isError: started.isError,
+      readOnly: false,
+      uiItem: {
+        type: "command",
+        command,
+        cwd: runCwd,
+        exitCode: started.isError ? 1 : 0,
+        durationMs: started.durationMs,
+        aggregatedOutput: started.output,
+      },
+    };
+  }
+
+  if (resolution.target === "detached") {
     const started = await startBackgroundShell(command, runCwd, logPath);
     const durationMs = Date.now() - t0;
     const pid = started.pid === null ? "unknown" : String(started.pid);
