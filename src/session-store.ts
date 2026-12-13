@@ -124,7 +124,9 @@ export class ThreadSessionStore {
       try {
         const stat = statSync(file);
         if (!stat.isFile()) continue;
-        const ageMs = now - Math.floor(stat.mtimeMs);
+        // A file written this millisecond can report an mtime marginally ahead of
+        // the clock, which would read as a negative age and never age out.
+        const ageMs = Math.max(0, now - Math.floor(stat.mtimeMs));
         if (ageMs < maxAgeMs) continue;
         rmSync(file, { force: true });
         removed += 1;
