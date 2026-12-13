@@ -1,14 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  closeSync,
   createWriteStream,
   existsSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -22,6 +19,12 @@ import type {
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { GatewayToolDef } from "./gateway.js";
 import type { ApprovalOutcome } from "./approvals.js";
+import {
+  registerPromotedTask,
+  resetBackgroundProbeForTests,
+  startBackgroundTask,
+} from "./background.js";
+import { describeError } from "./log.js";
 import { mcpManager } from "./mcp/manager.js";
 import { inferImageMimeType, isImageFilePath, MAX_VISION_IMAGE_BYTES } from "./vision.js";
 
@@ -33,24 +36,8 @@ const DEFAULT_READ_LINES = 400;
 const DEFAULT_BASH_TIMEOUT_MS = 120_000;
 const DEFAULT_AUTO_BACKGROUND_MS = 30_000;
 const AUTO_BACKGROUND_ENV = "BB_CCAPI_AUTO_BACKGROUND_MS";
-/** `bb terminal-job --help` is a capability check, not work: keep it short. */
-const BB_TERMINAL_JOB_PROBE_MS = 5_000;
-/** Starting a job only enqueues it, but the CLI is a node process on a cold start. */
-const BB_TERMINAL_JOB_RUN_MS = 20_000;
-const BB_TERMINAL_JOB_TITLE_CHARS = 60;
-const BB_TERMINAL_JOB_FALLBACK_DIR = "bb-ccapi-terminal-jobs";
-/** `bb terminal --help` is the capability check for terminal sessions. */
-const BB_TERMINAL_PROBE_MS = 5_000;
-/** Creating a terminal is one round trip to the daemon on a cold bb start. */
-const BB_TERMINAL_CREATE_MS = 20_000;
-const BB_TERMINAL_SEND_MS = 20_000;
-const BB_TERMINAL_OUTPUT_MS = 15_000;
-/** The shell needs a moment to print its prompt before the first read is useful. */
-const BB_TERMINAL_READY_MS = 600;
-const BB_TERMINAL_INITIAL_OUTPUT_BYTES = 2_000;
-const BB_TERMINAL_INITIAL_OUTPUT_CHARS = 1_500;
-/** Scripts live beside the detached logs, outside every workspace. */
-const BB_TERMINAL_SCRIPT_DIR = "bb-ccapi-bg";
+/** Logs for commands that outlive their call, outside every workspace. */
+const BACKGROUND_LOG_DIR = "bb-ccapi-bg";
 /** `where.exe bb` only ever runs once per process. */
 const BB_WHERE_TIMEOUT_MS = 5_000;
 const SKIP_DIRS = new Set([".git", "node_modules", "target", ".next", ".venv", "__pycache__"]);
@@ -73,50 +60,14 @@ export function resolveAutoBackgroundMs(explicit?: number): number {
   return DEFAULT_AUTO_BACKGROUND_MS;
 }
 
-export type BackgroundTarget = "foreground" | "job" | "terminal" | "detached";
-export type BackgroundResolution = { target: BackgroundTarget } | { error: string };
-
 /**
- * `background` decides where the command runs: foreground (the turn waits, and
- * the auto-background threshold applies), a bb terminal job (tracked, with a
- * completion message), a bb terminal session (tracked, on hosts whose terminal
- * CLI works but whose terminal-job plugin does not), or a detached process with
- * a log file.
+ * `background` is a boolean in the tool schema, but a model can still send an
+ * older value ("job", "terminal", "detached") from a conversation that predates
+ * it. Anything that is not a plain "no" means "start it in the background", so
+ * a stale value keeps working instead of turning into an error.
  */
-export function resolveBackgroundTarget(input: {
-  requested: unknown;
-  platform: NodeJS.Platform;
-  jobAvailable: boolean;
-  /** Omitted means "not known to work here", i.e. unavailable. */
-  terminalAvailable?: boolean;
-}): BackgroundResolution {
-  const { requested, jobAvailable, platform } = input;
-  const terminalAvailable = input.terminalAvailable === true;
-  if (requested === undefined || requested === null || requested === false) {
-    return { target: "foreground" };
-  }
-  if (requested === true) {
-    // A dev server wants to be tracked when bb can do it, detached otherwise.
-    return { target: jobAvailable ? "job" : terminalAvailable ? "terminal" : "detached" };
-  }
-  if (requested === "job") {
-    if (jobAvailable) return { target: "job" };
-    const reason =
-      platform === "win32"
-        ? "the terminal-jobs plugin does not support Windows targets"
-        : "the bb CLI has no terminal-job command";
-    return { error: `bb terminal-job is not available here (${reason}); use background: "detached".` };
-  }
-  if (requested === "terminal") {
-    if (terminalAvailable) return { target: "terminal" };
-    return {
-      error: 'bb terminal sessions are not available here; use background: "detached".',
-    };
-  }
-  if (requested === "detached") {
-    return { target: "detached" };
-  }
-  return { error: 'background must be true, false, "job", "terminal", or "detached".' };
+export function wantsBackgroundTask(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== false;
 }
 
 export interface ToolRunContext {
@@ -432,7 +383,7 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
   {
     name: "bash",
     description:
-      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. Start long-running processes such as dev servers with `background: true` instead of letting the turn wait on them: bb tracks the command (as a terminal job, or as a terminal session) when it can.",
+      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. A command with `background: true` is registered as a bb background task: it survives the turn, shows up in the thread, can be stopped from BB, and reports its exit code and last output at the start of a later turn.",
     parameters: {
       type: "object",
       properties: {
@@ -440,11 +391,9 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
         cwd: { type: "string", description: "Working directory (default workspace cwd)." },
         timeout_ms: { type: "integer", description: "Timeout in ms (default 120000)." },
         background: {
-          // anyOf rather than a union `type` array: the Responses backend is
-          // stricter than JSON Schema here, and the other tools all use anyOf.
-          anyOf: [{ type: "boolean" }, { type: "string", enum: ["job", "terminal", "detached"] }],
+          type: "boolean",
           description:
-            'true starts the command tracked when bb can track it — a terminal job where that plugin is available, otherwise a bb terminal session on Windows — and detached with a log file when neither is; "job" requires a tracked job; "terminal" requires a bb terminal session; "detached" always uses a detached process with a log file. Omit it for foreground execution, which moves to the background after the auto-background threshold.',
+            "'true' starts the command as a bb background task: it survives the turn, shows up in the thread, and can be stopped from BB. Omit it for foreground execution, which moves to the background after the auto-background threshold.",
         },
       },
       required: ["command"],
@@ -878,6 +827,8 @@ interface BashSubprocessResult {
   promoted: boolean;
   pid: number | null;
   logPath: string | null;
+  /** The registry id of a promoted command, when one was adopted. */
+  taskId: string | null;
 }
 
 /**
@@ -893,7 +844,13 @@ function runBashSubprocess(
   timeoutMs: number,
   signal: AbortSignal,
   onOutputDelta: ((text: string) => void) | undefined,
-  promotion: { afterMs: number; logPath: string } | null,
+  promotion: {
+    afterMs: number;
+    logPath: string;
+    command: string;
+    threadId: string;
+    startedAt: number;
+  } | null,
 ): Promise<BashSubprocessResult> {
   return new Promise((resolvePromise) => {
     const child = spawn(command, [...args], {
@@ -957,6 +914,7 @@ function runBashSubprocess(
         promoted: false,
         pid: child.pid ?? null,
         logPath: null,
+        taskId: null,
       });
     };
 
@@ -972,6 +930,16 @@ function runBashSubprocess(
       log = stream;
       const soFar = combinedOutput();
       if (soFar) stream.write(`${soFar}\n`);
+      // The child now outlives the turn, so it joins the same registry an
+      // explicit `background: true` uses: one item, one watcher, one note.
+      const adopted = registerPromotedTask({
+        pid: child.pid ?? null,
+        logPath: promotion.logPath,
+        command: promotion.command,
+        cwd,
+        threadId: promotion.threadId,
+        startedAt: promotion.startedAt,
+      });
       resolvePromise({
         code: null,
         output: soFar,
@@ -981,6 +949,7 @@ function runBashSubprocess(
         promoted: true,
         pid: child.pid ?? null,
         logPath: promotion.logPath,
+        taskId: adopted?.id ?? null,
       });
     };
 
@@ -1179,26 +1148,25 @@ const defaultBbCliRunner: BbCliRunner = (args, timeoutMs) =>
   });
 
 let bbCliRunner: BbCliRunner = defaultBbCliRunner;
-/** Set only by the test hook, so a fake CLI can stand in for a POSIX host. */
-let bbCliRunnerOverridden = false;
-/** Cached so a turn pays for the capability check at most once per process. */
-let terminalJobProbe: Promise<boolean> | null = null;
-let terminalProbe: Promise<boolean> | null = null;
 
-/** Test-only hook: route the terminal-job CLI calls through `fn`. */
+/** Test-only hook: route every bb CLI call through `fn`. */
 export function setBbCliRunnerForTests(fn: BbCliRunner): void {
   bbCliRunner = fn;
-  bbCliRunnerOverridden = true;
-  terminalJobProbe = null;
-  terminalProbe = null;
+  resetBackgroundProbeForTests();
 }
 
-/** Test-only hook: forget the cached probe and restore the real CLI runner. */
+/** Test-only hook: forget the cached probes and restore the real CLI runner. */
 export function resetBbCliProbeForTests(): void {
   bbCliRunner = defaultBbCliRunner;
-  bbCliRunnerOverridden = false;
-  terminalJobProbe = null;
-  terminalProbe = null;
+  resetBackgroundProbeForTests();
+}
+
+/**
+ * The bb CLI as an argv array, shared by the capability probes and the
+ * background tasks that start and read bb terminal sessions.
+ */
+export function runBbCli(args: string[], timeoutMs: number): Promise<BbCliRunResult> {
+  return bbCliRunner(args, timeoutMs);
 }
 
 /**
@@ -1208,405 +1176,6 @@ export function resetBbCliProbeForTests(): void {
  */
 export function runBbCliForTests(args: string[], timeoutMs = 10_000): Promise<BbCliRunResult> {
   return defaultBbCliRunner(args, timeoutMs);
-}
-
-/** Asks the CLI once whether it has `terminal-job run`; failures read as no. */
-function probeTerminalJob(): Promise<boolean> {
-  if (terminalJobProbe === null) {
-    terminalJobProbe = (async () => {
-      try {
-        const res = await bbCliRunner(["terminal-job", "--help"], BB_TERMINAL_JOB_PROBE_MS);
-        // Help text lands on stdout; accept stderr too, in case a version splits it.
-        return `${res.stdout}\n${res.stderr}`.includes("terminal-job run");
-      } catch {
-        // No CLI, a timeout, or a runner that threw: treat as unsupported.
-        return false;
-      }
-    })();
-  }
-  return terminalJobProbe;
-}
-
-/**
- * Whether this host can hand a command to `bb terminal-job`. Windows is out
- * without asking: the plugin refuses win32 targets and a POSIX artifact root,
- * so a probe there can only waste five seconds.
- */
-export async function bbSupportsTerminalJob(): Promise<boolean> {
-  if (process.platform === "win32") return false;
-  return probeTerminalJob();
-}
-
-/**
- * What `bash` asks before choosing a job target. Outside Windows that is simply
- * the CLI probe. On Windows it stays no too, unless a test installed its own
- * runner: that runner stands in for a host where terminal-job does exist, and
- * the job paths would otherwise be unreachable off POSIX.
- */
-async function terminalJobAvailable(): Promise<boolean> {
-  if (process.platform !== "win32") return bbSupportsTerminalJob();
-  return bbCliRunnerOverridden ? probeTerminalJob() : false;
-}
-
-/**
- * Asks the CLI once whether it can create terminal sessions. Unlike terminal-job
- * this is not platform-gated: `bb terminal` works on Windows too, which is the
- * whole point of the terminal target.
- */
-function probeBbTerminal(): Promise<boolean> {
-  if (terminalProbe === null) {
-    terminalProbe = (async () => {
-      try {
-        const res = await bbCliRunner(["terminal", "--help"], BB_TERMINAL_PROBE_MS);
-        const help = `${res.stdout}\n${res.stderr}`;
-        // bb lists it as `create|start [options] [command...]` under Commands;
-        // accept the spelled-out form some help layouts use as well.
-        return help.includes("terminal create") || /(^|\n)\s*(?:create|start)\b/.test(help);
-      } catch {
-        // No CLI, a timeout, or a runner that threw: treat as unsupported.
-        return false;
-      }
-    })();
-  }
-  return terminalProbe;
-}
-
-/**
- * What `bash` asks before choosing a terminal target. A test runner's answer is
- * the one that counts: the hooks above clear the cache, so a fake CLI stands in
- * for a host with (or without) terminal sessions.
- */
-async function terminalAvailable(): Promise<boolean> {
-  return probeBbTerminal();
-}
-
-function asRecord(v: unknown): Record<string, unknown> | null {
-  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-}
-
-function pickNonEmptyString(...values: unknown[]): string | null {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim().length > 0) return value.trim();
-  }
-  return null;
-}
-
-/**
- * bb can print warnings around its `--json` payload (and exits non-zero after a
- * clean run), so read the widest `{...}` block and treat a parse failure as "no
- * id" rather than an error: the raw text still tells the model what happened.
- */
-function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  try {
-    return asRecord(JSON.parse(raw.slice(start, end + 1)) as unknown);
-  } catch {
-    return null;
-  }
-}
-
-/** A single-quoted POSIX argument; an embedded quote closes and reopens it. */
-function shellSingleQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-/** `bash: ` plus the first 60 characters of the command, reduced to safe glyphs. */
-function terminalJobTitle(command: string): string {
-  const head = command.slice(0, BB_TERMINAL_JOB_TITLE_CHARS).replace(/[\r\n]+/g, " ");
-  const cleaned = head.replace(/[^A-Za-z0-9 .:_\/\\-]/g, "-").trim();
-  return cleaned.length > 0 ? `bash: ${cleaned}` : "bash";
-}
-
-function terminalJobArtifactRoot(): string {
-  const storage = process.env.BB_THREAD_STORAGE;
-  return storage !== undefined && storage.trim().length > 0
-    ? join(storage.trim(), "terminal-jobs")
-    : join(tmpdir(), BB_TERMINAL_JOB_FALLBACK_DIR);
-}
-
-interface TerminalJobStart {
-  output: string;
-  isError: boolean;
-  title: string;
-  durationMs: number;
-}
-
-/**
- * Hand the command to `bb terminal-job run` so bb owns it from the start: the
- * output goes to the thread's artifact root and bb posts a completion message to
- * the thread when the job exits. Only the `--json` payload decides success — a
- * missing job id is a degraded start, not a failed call.
- */
-async function startTerminalJob(command: string, cwd: string, ctx: ToolRunContext): Promise<TerminalJobStart> {
-  const t0 = Date.now();
-  const title = terminalJobTitle(command);
-  const artifactRoot = terminalJobArtifactRoot();
-  try {
-    mkdirSync(artifactRoot, { recursive: true });
-  } catch {
-    // The CLI creates its own tree; a failure here only costs the fallback root.
-  }
-
-  let stdout = "";
-  let stderr = "";
-  let cliError = "";
-  try {
-    const res = await bbCliRunner(
-      [
-        "terminal-job",
-        "run",
-        "--title",
-        title,
-        "--thread",
-        ctx.threadId,
-        "--notify-thread",
-        ctx.threadId,
-        "--artifact-root",
-        artifactRoot,
-        "--json",
-        "--",
-        "/bin/bash",
-        "-lc",
-        `cd ${shellSingleQuote(cwd)} && ${command}`,
-      ],
-      BB_TERMINAL_JOB_RUN_MS,
-    );
-    stdout = res.stdout;
-    stderr = res.stderr;
-  } catch (err) {
-    cliError = err instanceof Error ? err.message : String(err);
-  }
-  const durationMs = Date.now() - t0;
-
-  if (cliError !== "") {
-    return { output: `Failed to start a bb terminal job: ${cliError}`, isError: true, title, durationMs };
-  }
-
-  const parsed = extractJsonObject(stdout);
-  const jobRecord = asRecord(parsed?.job);
-  const terminalRecord = asRecord(parsed?.terminal);
-  const jobId = pickNonEmptyString(parsed?.jobId, jobRecord?.id, parsed?.id);
-  const terminalId = pickNonEmptyString(parsed?.terminalId, terminalRecord?.id, parsed?.terminal);
-  const logPath = pickNonEmptyString(parsed?.logPath, parsed?.log) ?? artifactRoot;
-
-  if (jobId === null) {
-    const raw = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") || "(no output)";
-    return {
-      output: `bb did not report a job id; raw output:\n${truncateText(raw, 2000)}`,
-      isError: false,
-      title,
-      durationMs,
-    };
-  }
-
-  const terminal = terminalId ?? "unknown";
-  const lines = [
-    "Started as a tracked bb terminal job. The command keeps running after this tool returns, and bb posts a completion message to this thread when it exits.",
-    `title=${title}`,
-    `job=${jobId}`,
-    `terminal=${terminal}`,
-    `log=${logPath}`,
-    "",
-    `inspect: bb terminal-job show ${jobId} --json`,
-    `output:  bb terminal output ${terminal} --plain --tail-bytes 4000`,
-    `stop:    bb terminal stop ${terminal}`,
-  ];
-  return { output: lines.join("\n"), isError: false, title, durationMs };
-}
-
-/** A single-quoted PowerShell literal; an embedded quote is doubled. */
-function powershellSingleQuote(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
-}
-
-/**
- * Writes the command to a script file and returns the one line the shell has to
- * run. The command text never travels through an argv list or a shell command
- * line: the terminal gets a path, and the file holds the command verbatim.
- */
-function writeBackgroundScript(command: string, cwd: string): { script: string; kickoff: string } {
-  const win = process.platform === "win32";
-  const dir = join(tmpdir(), BB_TERMINAL_SCRIPT_DIR);
-  mkdirSync(dir, { recursive: true });
-  const script = join(dir, `${Date.now()}-${randomBytes(3).toString("hex")}.${win ? "ps1" : "sh"}`);
-  const body = win
-    ? `Set-Location -LiteralPath ${powershellSingleQuote(cwd)}\n${command}\n`
-    : `cd ${shellSingleQuote(cwd)}\n${command}\n`;
-  writeFileSync(script, body, "utf8");
-  // This string is interpreted by the terminal's shell, so the quotes belong here.
-  const kickoff = win
-    ? `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${script}"`
-    : `/bin/bash "${script}"`;
-  return { script, kickoff };
-}
-
-/** Removes a script nothing will ever run; a temp file is not worth failing on. */
-function removeBackgroundScript(script: string): void {
-  if (script === "") return;
-  try {
-    rmSync(script, { force: true });
-  } catch {
-    // Best effort: the OS cleans the temp directory eventually.
-  }
-}
-
-interface TerminalStart {
-  output: string;
-  isError: boolean;
-  durationMs: number;
-}
-
-/**
- * Start the command in a bb terminal session: bb owns the shell from the moment
- * it exists, so it outlives this turn and shows up in the thread's terminals.
- * The terminal is created empty on purpose — `bb terminal create -- <cmd>`
- * mangles arguments on Windows — and the script path is typed into it instead.
- * Only a terminal that could not be created fails the call; a send that fails is
- * reported with the ids so the caller can still attach or stop it.
- */
-async function startBbTerminal(command: string, cwd: string, ctx: ToolRunContext): Promise<TerminalStart> {
-  const t0 = Date.now();
-  const title = terminalJobTitle(command);
-  let script = "";
-  let kickoff = "";
-  try {
-    const prepared = writeBackgroundScript(command, cwd);
-    script = prepared.script;
-    kickoff = prepared.kickoff;
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    return { output: `Failed to write the background script: ${reason}`, isError: true, durationMs: Date.now() - t0 };
-  }
-
-  let stdout = "";
-  let stderr = "";
-  let cliError = "";
-  try {
-    const res = await bbCliRunner(
-      ["terminal", "create", "--title", title, "--thread", ctx.threadId, "--json"],
-      BB_TERMINAL_CREATE_MS,
-    );
-    stdout = res.stdout;
-    stderr = res.stderr;
-  } catch (err) {
-    cliError = err instanceof Error ? err.message : String(err);
-  }
-
-  if (cliError !== "") {
-    removeBackgroundScript(script);
-    return { output: `Failed to start a bb terminal session: ${cliError}`, isError: true, durationMs: Date.now() - t0 };
-  }
-
-  const created = extractJsonObject(stdout);
-  const terminalId = pickNonEmptyString(created?.id, asRecord(created?.terminal)?.id, created?.terminalId);
-  if (terminalId === null) {
-    removeBackgroundScript(script);
-    const raw = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") || "(no output)";
-    return {
-      output: `bb did not report a terminal id; raw output:\n${truncateText(raw, 2000)}`,
-      isError: true,
-      durationMs: Date.now() - t0,
-    };
-  }
-
-  let sendError = "";
-  try {
-    const sent = await bbCliRunner(
-      ["terminal", "send", terminalId, "--text", kickoff, "--enter", "--json"],
-      BB_TERMINAL_SEND_MS,
-    );
-    const parsedSend = extractJsonObject(sent.stdout);
-    if (parsedSend?.ok === false) {
-      sendError =
-        pickNonEmptyString(asRecord(parsedSend.error)?.message, sent.stderr.trim()) ?? "unknown error";
-    }
-  } catch (err) {
-    sendError = err instanceof Error ? err.message : String(err);
-  }
-  if (sendError !== "") {
-    return {
-      output: [
-        `bb terminal ${terminalId} was created, but the command could not be sent: ${sendError}`,
-        `terminal=${terminalId}`,
-        `script=${script}`,
-        "",
-        `stop it with:  bb terminal stop ${terminalId}`,
-      ].join("\n"),
-      isError: false,
-      durationMs: Date.now() - t0,
-    };
-  }
-
-  await new Promise<void>((settleWait) => {
-    const timer = setTimeout(settleWait, BB_TERMINAL_READY_MS);
-    timer.unref?.();
-  });
-
-  let initial = "";
-  try {
-    const read = await bbCliRunner(
-      ["terminal", "output", terminalId, "--plain", "--tail-bytes", String(BB_TERMINAL_INITIAL_OUTPUT_BYTES)],
-      BB_TERMINAL_OUTPUT_MS,
-    );
-    initial = read.stdout.trim();
-  } catch {
-    // The session is running either way; the model can read the output itself.
-  }
-
-  const lines = [
-    "Started in a bb terminal session. bb owns it: it survives this turn, shows up in the thread's terminals, and can be stopped from BB.",
-    `terminal=${terminalId}`,
-    "",
-    `read the output with: bb terminal output ${terminalId} --plain --tail-bytes 4000`,
-    `stop it with:         bb terminal stop ${terminalId}`,
-    "",
-    "Output so far:",
-    initial.length > 0 ? truncateText(initial, BB_TERMINAL_INITIAL_OUTPUT_CHARS) : "(no output yet)",
-  ];
-  return { output: lines.join("\n"), isError: false, durationMs: Date.now() - t0 };
-}
-
-/**
- * Start a command detached, with stdout and stderr going straight to a log file,
- * so it survives this call (and the turn) without holding a pipe open.
- */
-async function startBackgroundShell(
-  command: string,
-  cwd: string,
-  logPath: string,
-): Promise<{ pid: number | null; spawnError: string }> {
-  mkdirSync(dirname(logPath), { recursive: true });
-  const fd = openSync(logPath, "a");
-  const shellExe = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
-  const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
-  let spawnError = "";
-  const child: ChildProcess = (() => {
-    try {
-      return spawn(shellExe, shellArgs, {
-        cwd,
-        env: process.env,
-        windowsHide: true,
-        detached: true,
-        stdio: ["ignore", fd, fd],
-      });
-    } finally {
-      // The child holds its own copy of the descriptor.
-      closeSync(fd);
-    }
-  })();
-  child.on("error", (err) => {
-    spawnError = `Failed to start ${shellExe}: ${err.message}`;
-  });
-  child.unref();
-  // A spawn failure (missing shell, bad cwd) is reported on a later tick, so give
-  // it a moment rather than claiming a pid that never ran.
-  await new Promise<void>((resolveWait) => {
-    const timer = setTimeout(resolveWait, 200);
-    timer.unref?.();
-  });
-  return { pid: child.pid ?? null, spawnError };
 }
 
 async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
@@ -1763,94 +1332,47 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   const timeoutMs = Math.max(1000, Math.min(600_000, Math.floor(asNumber(args.timeout_ms) ?? DEFAULT_BASH_TIMEOUT_MS)));
   const shellExe = process.platform === "win32" ? "powershell.exe" : "/bin/bash";
   const shellArgs = process.platform === "win32" ? ["-NoProfile", "-Command", command] : ["-lc", command];
-  const logPath = join(tmpdir(), "bb-ccapi-bg", `${Date.now()}-${randomBytes(3).toString("hex")}.log`);
+  const logPath = join(tmpdir(), BACKGROUND_LOG_DIR, `${Date.now()}-${randomBytes(3).toString("hex")}.log`);
   const readHint = (logFile: string, prefix = "Read the log with: "): string =>
     `${prefix} Get-Content "${logFile}" -Tail 50   (Windows) / tail -n 50 "${logFile}" (Unix)`;
 
   const t0 = Date.now();
 
-  // The capability checks cost a bb spawn each, so only ask when the answer can
-  // change the outcome: an omission or `false` never runs a job, and `true` only
-  // needs the terminal answer when a job is out of reach.
-  const jobAvailable =
-    args.background === true || args.background === "job" ? await terminalJobAvailable() : false;
-  const terminalNeeded =
-    args.background === "terminal" || (args.background === true && !jobAvailable);
-  const resolution = resolveBackgroundTarget({
-    requested: args.background,
-    platform: process.platform,
-    jobAvailable,
-    terminalAvailable: terminalNeeded ? await terminalAvailable() : false,
-  });
-  if ("error" in resolution) {
-    return {
-      output: resolution.error,
-      isError: true,
-      readOnly: false,
-      uiItem: { type: "command", command, cwd: runCwd, exitCode: 1 },
-    };
-  }
-
-  if (resolution.target === "job") {
-    const started = await startTerminalJob(command, runCwd, ctx);
-    return {
-      output: started.output,
-      isError: started.isError,
-      readOnly: false,
-      uiItem: {
-        type: "command",
-        command,
-        cwd: runCwd,
-        exitCode: started.isError ? 1 : 0,
-        durationMs: started.durationMs,
-        aggregatedOutput: started.output,
-      },
-    };
-  }
-
-  if (resolution.target === "terminal") {
-    const started = await startBbTerminal(command, runCwd, ctx);
-    return {
-      output: started.output,
-      isError: started.isError,
-      readOnly: false,
-      uiItem: {
-        type: "command",
-        command,
-        cwd: runCwd,
-        exitCode: started.isError ? 1 : 0,
-        durationMs: started.durationMs,
-        aggregatedOutput: started.output,
-      },
-    };
-  }
-
-  if (resolution.target === "detached") {
-    const started = await startBackgroundShell(command, runCwd, logPath);
-    const durationMs = Date.now() - t0;
-    const pid = started.pid === null ? "unknown" : String(started.pid);
-    const text = [
-      "Started in the background. It keeps running after this tool returns.",
-      `pid=${pid}`,
-      `log=${logPath}`,
-      "",
-      readHint(logPath),
-      `Stop it with:      taskkill /PID ${pid} /T /F          (Windows) / kill ${pid}              (Unix)`,
-    ].join("\n");
-    return {
-      output: started.spawnError ? `${started.spawnError}\n${text}` : text,
-      // A shell that never started is a failed call, not a running job.
-      isError: started.spawnError.length > 0,
-      readOnly: false,
-      uiItem: {
-        type: "command",
-        command,
-        cwd: runCwd,
-        exitCode: started.spawnError.length > 0 ? 1 : 0,
-        durationMs,
-        aggregatedOutput: text,
-      },
-    };
+  // Which mechanism carries the task is this plugin's decision, not the model's:
+  // one boolean, and the command shows up in the thread as a bb background task
+  // either way, with its exit reported into the next turn.
+  if (wantsBackgroundTask(args.background)) {
+    try {
+      const started = await startBackgroundTask({ command, cwd: runCwd, ctx });
+      return {
+        output: started.text,
+        isError: false,
+        readOnly: false,
+        uiItem: {
+          type: "command",
+          command,
+          cwd: runCwd,
+          exitCode: 0,
+          durationMs: Date.now() - t0,
+          aggregatedOutput: started.text,
+        },
+      };
+    } catch (error) {
+      const message = `Failed to start a background task: ${describeError(error)}`;
+      return {
+        output: message,
+        isError: true,
+        readOnly: false,
+        uiItem: {
+          type: "command",
+          command,
+          cwd: runCwd,
+          exitCode: 1,
+          durationMs: Date.now() - t0,
+          aggregatedOutput: message,
+        },
+      };
+    }
   }
 
   // A command that outlives the grace period is detached instead of blocking the
@@ -1863,7 +1385,9 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
     timeoutMs,
     ctx.signal,
     ctx.onOutputDelta,
-    promoteAfterMs > 0 ? { afterMs: promoteAfterMs, logPath } : null,
+    promoteAfterMs > 0
+      ? { afterMs: promoteAfterMs, logPath, command, threadId: ctx.threadId, startedAt: t0 }
+      : null,
   );
   const durationMs = Date.now() - t0;
 
@@ -1876,6 +1400,8 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
       `pid=${pid}`,
       `log=${log}`,
     ];
+    // Same registry as `background: true`: one item, one watcher, one note.
+    if (res.taskId !== null) lines.push(`task=${res.taskId}`);
     if (res.output) lines.push("", "Output so far:", truncateText(res.output, MAX_CMD_OUTPUT_CHARS));
     lines.push("", readHint(log, "Read more with:"));
     const text = lines.join("\n");

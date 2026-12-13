@@ -46,6 +46,7 @@ import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth
 import { parseProviderCheckpointId, resolveCheckpointSlice } from "./src/checkpoints.js";
 import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capabilities.js";
 import { trimTrailingDanglingToolCalls } from "./src/tool-repair.js";
+import { initBackground, reconcileOnStart, stopBackgroundTask } from "./src/background.js";
 import { CC_VERSION, DEFAULT_BASE_URL } from "./src/constants.js";
 import { withNoTurnFallback } from "./src/deltas.js";
 import { orphanedSessionOnRestart } from "./src/session-gc.js";
@@ -226,6 +227,8 @@ function requestApprovalFromBb(args: {
 
 let bridgeDataDir: string = process.cwd();
 let sessionStore: ThreadSessionStore | null = null;
+/** Records from a previous host are closed once, on the first initialize. */
+let reconciledBackgroundTasks = false;
 /** Pruning is a startup chore; once per process is enough. */
 let prunedSessionFiles = false;
 let accountStateStore: AccountStateStore | null = null;
@@ -396,6 +399,14 @@ async function handleRequest(request: { id: string | number; method: string; par
           commands: { list: false },
         },
       });
+      // A record left by a host that is gone cannot still be running: close it
+      // as interrupted now that bb is listening, so no background item stays
+      // "running" in a thread forever.
+      if (!reconciledBackgroundTasks) {
+        reconciledBackgroundTasks = true;
+        const closed = reconcileOnStart(emitDeltas);
+        if (closed > 0) logWarn(`closed ${closed} background task(s) left over from a previous host`);
+      }
       return;
     }
 
@@ -586,6 +597,10 @@ async function handleRequest(request: { id: string | number; method: string; par
         providerThreadId: p.providerThreadId,
         sessionRestorable: true,
       });
+      // This thread has a fresh host: whatever its records say was running is
+      // stale for it, so report it as interrupted instead of leaving it open.
+      const closed = reconcileOnStart(emitDeltas, p.threadId);
+      if (closed > 0) logWarn(`closed ${closed} background task(s) on resume of ${p.threadId}`);
       return;
     }
 
@@ -772,9 +787,11 @@ async function handleRequest(request: { id: string | number; method: string; par
     case BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop: {
       const parsed = threadBackgroundTaskStopParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
-      // This provider runs no background task families, so there is never one to
-      // stop: ack anyway, or BB would report a stop that failed.
-      io.sendResult(request.id, { ok: true });
+      // `familyId` is the id this provider put on the item, which is the task id.
+      // A task this host no longer runs is not an error: BB may ask after a
+      // restart, and "nothing to stop" is the honest answer.
+      const stopped = await stopBackgroundTask(parsed.data.threadId, parsed.data.familyId);
+      io.sendResult(request.id, { ok: stopped });
       return;
     }
 
@@ -866,6 +883,8 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
       if (removed > 0) logWarn(`pruned ${removed} orphaned thread session file(s)`);
     }
     accountStateStore = new AccountStateStore(resolveSharedStateFile(ctx.dataDir));
+    // Background tasks report into the thread through this one emit function.
+    initBackground({ emit: emitDeltas, dataDir: ctx.dataDir });
   },
   handleLine,
   onClose: shutdownAll,

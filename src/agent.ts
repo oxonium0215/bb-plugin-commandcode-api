@@ -56,6 +56,7 @@ import {
   type ToolRunContext,
 } from "./tools.js";
 import { appendUnansweredToolResults, repairDanglingToolCalls } from "./tool-repair.js";
+import { drainSettledNotes } from "./background.js";
 import {
   describeImageWithVisionModel,
   inferImageMimeType,
@@ -595,6 +596,15 @@ export async function runAgentTurn(args: {
     logWarn(
       `repaired ${repairedDangling} unanswered tool call(s) in ${session.providerThreadId}`,
     );
+    persist();
+  }
+
+  // Background tasks that ended since the last turn are news the model would
+  // otherwise have to poll for. They ride in as a plain user message (this
+  // gateway has no `system` role in the history), right before the new request.
+  const finishedBackgroundTask = drainSettledNotes(session.threadId);
+  if (finishedBackgroundTask !== null) {
+    session.messages.push({ role: "user", content: finishedBackgroundTask });
     persist();
   }
 
