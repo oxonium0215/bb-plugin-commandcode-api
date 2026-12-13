@@ -1,17 +1,19 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
   createWriteStream,
+  existsSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
   createPendingToolCallTracker,
   DeltaItemShape,
@@ -37,6 +39,20 @@ const BB_TERMINAL_JOB_PROBE_MS = 5_000;
 const BB_TERMINAL_JOB_RUN_MS = 20_000;
 const BB_TERMINAL_JOB_TITLE_CHARS = 60;
 const BB_TERMINAL_JOB_FALLBACK_DIR = "bb-ccapi-terminal-jobs";
+/** `bb terminal --help` is the capability check for terminal sessions. */
+const BB_TERMINAL_PROBE_MS = 5_000;
+/** Creating a terminal is one round trip to the daemon on a cold bb start. */
+const BB_TERMINAL_CREATE_MS = 20_000;
+const BB_TERMINAL_SEND_MS = 20_000;
+const BB_TERMINAL_OUTPUT_MS = 15_000;
+/** The shell needs a moment to print its prompt before the first read is useful. */
+const BB_TERMINAL_READY_MS = 600;
+const BB_TERMINAL_INITIAL_OUTPUT_BYTES = 2_000;
+const BB_TERMINAL_INITIAL_OUTPUT_CHARS = 1_500;
+/** Scripts live beside the detached logs, outside every workspace. */
+const BB_TERMINAL_SCRIPT_DIR = "bb-ccapi-bg";
+/** `where.exe bb` only ever runs once per process. */
+const BB_WHERE_TIMEOUT_MS = 5_000;
 const SKIP_DIRS = new Set([".git", "node_modules", "target", ".next", ".venv", "__pycache__"]);
 
 /**
@@ -57,26 +73,31 @@ export function resolveAutoBackgroundMs(explicit?: number): number {
   return DEFAULT_AUTO_BACKGROUND_MS;
 }
 
-export type BackgroundTarget = "foreground" | "job" | "detached";
+export type BackgroundTarget = "foreground" | "job" | "terminal" | "detached";
 export type BackgroundResolution = { target: BackgroundTarget } | { error: string };
 
 /**
  * `background` decides where the command runs: foreground (the turn waits, and
  * the auto-background threshold applies), a bb terminal job (tracked, with a
- * completion message), or a detached process with a log file.
+ * completion message), a bb terminal session (tracked, on hosts whose terminal
+ * CLI works but whose terminal-job plugin does not), or a detached process with
+ * a log file.
  */
 export function resolveBackgroundTarget(input: {
   requested: unknown;
   platform: NodeJS.Platform;
   jobAvailable: boolean;
+  /** Omitted means "not known to work here", i.e. unavailable. */
+  terminalAvailable?: boolean;
 }): BackgroundResolution {
   const { requested, jobAvailable, platform } = input;
+  const terminalAvailable = input.terminalAvailable === true;
   if (requested === undefined || requested === null || requested === false) {
     return { target: "foreground" };
   }
   if (requested === true) {
     // A dev server wants to be tracked when bb can do it, detached otherwise.
-    return { target: jobAvailable ? "job" : "detached" };
+    return { target: jobAvailable ? "job" : terminalAvailable ? "terminal" : "detached" };
   }
   if (requested === "job") {
     if (jobAvailable) return { target: "job" };
@@ -86,10 +107,16 @@ export function resolveBackgroundTarget(input: {
         : "the bb CLI has no terminal-job command";
     return { error: `bb terminal-job is not available here (${reason}); use background: "detached".` };
   }
+  if (requested === "terminal") {
+    if (terminalAvailable) return { target: "terminal" };
+    return {
+      error: 'bb terminal sessions are not available here; use background: "detached".',
+    };
+  }
   if (requested === "detached") {
     return { target: "detached" };
   }
-  return { error: 'background must be true, false, "job", or "detached".' };
+  return { error: 'background must be true, false, "job", "terminal", or "detached".' };
 }
 
 export interface ToolRunContext {
@@ -405,7 +432,7 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
   {
     name: "bash",
     description:
-      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. Start long-running processes such as dev servers with `background: true` instead of letting the turn wait on them: bb tracks the command as a terminal job when it can, and posts a completion message to this thread when the job exits.",
+      "Execute a shell command (PowerShell on Windows, bash on Unix). For verbose outputs like cargo test / git diff, prefer prefixing with `rtk <cmd>` when available. Start long-running processes such as dev servers with `background: true` instead of letting the turn wait on them: bb tracks the command (as a terminal job, or as a terminal session) when it can.",
     parameters: {
       type: "object",
       properties: {
@@ -415,9 +442,9 @@ const BUILTIN_TOOLS: readonly GatewayToolDef[] = [
         background: {
           // anyOf rather than a union `type` array: the Responses backend is
           // stricter than JSON Schema here, and the other tools all use anyOf.
-          anyOf: [{ type: "boolean" }, { type: "string", enum: ["job", "detached"] }],
+          anyOf: [{ type: "boolean" }, { type: "string", enum: ["job", "terminal", "detached"] }],
           description:
-            'true starts the command tracked when bb can track it (terminal-job) and detached otherwise; "job" requires a tracked job; "detached" always uses a detached process with a log file. Omit it for foreground execution, which moves to the background after the auto-background threshold.',
+            'true starts the command tracked when bb can track it — a terminal job where that plugin is available, otherwise a bb terminal session on Windows — and detached with a log file when neither is; "job" requires a tracked job; "terminal" requires a bb terminal session; "detached" always uses a detached process with a log file. Omit it for foreground execution, which moves to the background after the auto-background threshold.',
         },
       },
       required: ["command"],
@@ -998,17 +1025,106 @@ function runBashSubprocess(
   });
 }
 
-interface BbCliRunResult {
+export interface BbCliRunResult {
   stdout: string;
   stderr: string;
 }
 
 type BbCliRunner = (args: string[], timeoutMs: number) => Promise<BbCliRunResult>;
 
-/** The bb CLI to call: an explicit override, then BB's own path, then PATH. */
-function resolveBbBinary(): string {
-  const explicit = process.env.BB_CCAPI_BB_BIN ?? process.env.BB_CLI;
-  return explicit !== undefined && explicit.trim().length > 0 ? explicit.trim() : "bb";
+/** How to launch the bb CLI so an argv array reaches it intact. */
+export interface BbCommand {
+  file: string;
+  /** Arguments that go before the CLI arguments, e.g. the ESM entry for node. */
+  argv: string[];
+}
+
+function isFile(path: string): boolean {
+  try {
+    return existsSync(path);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Turns a discovered bb executable into an argv-safe launch command. Windows
+ * ships `bb` as an extensionless ESM entry plus a `bb.cmd` wrapper that just
+ * runs `node <entry> %*`; spawning either one through a shell would rewrite the
+ * arguments (quotes, spaces, `&`), so both are re-launched as `node <entry>`
+ * with `shell: false`.
+ */
+function bbCommandFor(path: string): BbCommand {
+  const ext = extname(path).toLowerCase();
+  if (ext === ".cmd" || ext === ".bat") {
+    let source = "";
+    try {
+      source = readFileSync(path, "utf8");
+    } catch {
+      return { file: path, argv: [] };
+    }
+    const referenced = /node\s+"?([^"\r\n]+)"?/i.exec(source)?.[1]?.trim();
+    if (referenced === undefined || referenced.length === 0) {
+      // Without a script reference this wrapper can only run through cmd.exe.
+      return { file: path, argv: [] };
+    }
+    // `%~dp0` is the wrapper's own directory and carries its trailing separator.
+    const script = referenced.startsWith("%~dp0")
+      ? join(dirname(path), referenced.slice("%~dp0".length))
+      : referenced;
+    return { file: process.execPath, argv: [script] };
+  }
+  if (ext === "" || ext === ".js" || ext === ".mjs") {
+    // bb's entry point is an ESM script with a shebang; Windows cannot exec it.
+    return { file: process.execPath, argv: [path] };
+  }
+  return { file: path, argv: [] };
+}
+
+/** The first `bb` on PATH, as `where.exe` reports it (Windows only). */
+function findBbOnWindowsPath(): string | null {
+  try {
+    const res = spawnSync("where.exe", ["bb"], {
+      encoding: "utf8",
+      timeout: BB_WHERE_TIMEOUT_MS,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const found = (res.stdout ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && isFile(line));
+    return found ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Memoised launch command: resolution costs a `where.exe` on Windows. */
+let bbCommand: BbCommand | null = null;
+
+/** Test-only hook: forget the memoised launch command. */
+export function resetBbCommandCacheForTests(): void {
+  bbCommand = null;
+}
+
+/** An explicit override, then the Windows PATH lookup, then plain `bb`. */
+function resolveBbCommand(): BbCommand {
+  if (bbCommand !== null) return bbCommand;
+  bbCommand = detectBbCommand();
+  return bbCommand;
+}
+
+function detectBbCommand(): BbCommand {
+  for (const raw of [process.env.BB_CCAPI_BB_BIN, process.env.BB_CLI]) {
+    const path = raw?.trim();
+    if (path !== undefined && path.length > 0 && isFile(path)) return bbCommandFor(path);
+  }
+  if (process.platform === "win32") {
+    const found = findBbOnWindowsPath();
+    if (found !== null) return bbCommandFor(found);
+  }
+  return { file: "bb", argv: [] };
 }
 
 /**
@@ -1028,7 +1144,8 @@ const defaultBbCliRunner: BbCliRunner = (args, timeoutMs) =>
     };
     let child: ChildProcess;
     try {
-      child = spawn(resolveBbBinary(), [...args], {
+      const cmd = resolveBbCommand();
+      child = spawn(cmd.file, [...cmd.argv, ...args], {
         env: process.env,
         windowsHide: true,
         shell: false,
@@ -1066,12 +1183,14 @@ let bbCliRunner: BbCliRunner = defaultBbCliRunner;
 let bbCliRunnerOverridden = false;
 /** Cached so a turn pays for the capability check at most once per process. */
 let terminalJobProbe: Promise<boolean> | null = null;
+let terminalProbe: Promise<boolean> | null = null;
 
 /** Test-only hook: route the terminal-job CLI calls through `fn`. */
 export function setBbCliRunnerForTests(fn: BbCliRunner): void {
   bbCliRunner = fn;
   bbCliRunnerOverridden = true;
   terminalJobProbe = null;
+  terminalProbe = null;
 }
 
 /** Test-only hook: forget the cached probe and restore the real CLI runner. */
@@ -1079,6 +1198,16 @@ export function resetBbCliProbeForTests(): void {
   bbCliRunner = defaultBbCliRunner;
   bbCliRunnerOverridden = false;
   terminalJobProbe = null;
+  terminalProbe = null;
+}
+
+/**
+ * Test-only hook: run the real CLI runner, the one bb calls, without installing
+ * a fake. Exposed so a test can prove the launch command keeps an argv array
+ * intact all the way to a process.
+ */
+export function runBbCliForTests(args: string[], timeoutMs = 10_000): Promise<BbCliRunResult> {
+  return defaultBbCliRunner(args, timeoutMs);
 }
 
 /** Asks the CLI once whether it has `terminal-job run`; failures read as no. */
@@ -1117,6 +1246,38 @@ export async function bbSupportsTerminalJob(): Promise<boolean> {
 async function terminalJobAvailable(): Promise<boolean> {
   if (process.platform !== "win32") return bbSupportsTerminalJob();
   return bbCliRunnerOverridden ? probeTerminalJob() : false;
+}
+
+/**
+ * Asks the CLI once whether it can create terminal sessions. Unlike terminal-job
+ * this is not platform-gated: `bb terminal` works on Windows too, which is the
+ * whole point of the terminal target.
+ */
+function probeBbTerminal(): Promise<boolean> {
+  if (terminalProbe === null) {
+    terminalProbe = (async () => {
+      try {
+        const res = await bbCliRunner(["terminal", "--help"], BB_TERMINAL_PROBE_MS);
+        const help = `${res.stdout}\n${res.stderr}`;
+        // bb lists it as `create|start [options] [command...]` under Commands;
+        // accept the spelled-out form some help layouts use as well.
+        return help.includes("terminal create") || /(^|\n)\s*(?:create|start)\b/.test(help);
+      } catch {
+        // No CLI, a timeout, or a runner that threw: treat as unsupported.
+        return false;
+      }
+    })();
+  }
+  return terminalProbe;
+}
+
+/**
+ * What `bash` asks before choosing a terminal target. A test runner's answer is
+ * the one that counts: the hooks above clear the cache, so a fake CLI stands in
+ * for a host with (or without) terminal sessions.
+ */
+async function terminalAvailable(): Promise<boolean> {
+  return probeBbTerminal();
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -1253,6 +1414,158 @@ async function startTerminalJob(command: string, cwd: string, ctx: ToolRunContex
     `stop:    bb terminal stop ${terminal}`,
   ];
   return { output: lines.join("\n"), isError: false, title, durationMs };
+}
+
+/** A single-quoted PowerShell literal; an embedded quote is doubled. */
+function powershellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/**
+ * Writes the command to a script file and returns the one line the shell has to
+ * run. The command text never travels through an argv list or a shell command
+ * line: the terminal gets a path, and the file holds the command verbatim.
+ */
+function writeBackgroundScript(command: string, cwd: string): { script: string; kickoff: string } {
+  const win = process.platform === "win32";
+  const dir = join(tmpdir(), BB_TERMINAL_SCRIPT_DIR);
+  mkdirSync(dir, { recursive: true });
+  const script = join(dir, `${Date.now()}-${randomBytes(3).toString("hex")}.${win ? "ps1" : "sh"}`);
+  const body = win
+    ? `Set-Location -LiteralPath ${powershellSingleQuote(cwd)}\n${command}\n`
+    : `cd ${shellSingleQuote(cwd)}\n${command}\n`;
+  writeFileSync(script, body, "utf8");
+  // This string is interpreted by the terminal's shell, so the quotes belong here.
+  const kickoff = win
+    ? `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${script}"`
+    : `/bin/bash "${script}"`;
+  return { script, kickoff };
+}
+
+/** Removes a script nothing will ever run; a temp file is not worth failing on. */
+function removeBackgroundScript(script: string): void {
+  if (script === "") return;
+  try {
+    rmSync(script, { force: true });
+  } catch {
+    // Best effort: the OS cleans the temp directory eventually.
+  }
+}
+
+interface TerminalStart {
+  output: string;
+  isError: boolean;
+  durationMs: number;
+}
+
+/**
+ * Start the command in a bb terminal session: bb owns the shell from the moment
+ * it exists, so it outlives this turn and shows up in the thread's terminals.
+ * The terminal is created empty on purpose — `bb terminal create -- <cmd>`
+ * mangles arguments on Windows — and the script path is typed into it instead.
+ * Only a terminal that could not be created fails the call; a send that fails is
+ * reported with the ids so the caller can still attach or stop it.
+ */
+async function startBbTerminal(command: string, cwd: string, ctx: ToolRunContext): Promise<TerminalStart> {
+  const t0 = Date.now();
+  const title = terminalJobTitle(command);
+  let script = "";
+  let kickoff = "";
+  try {
+    const prepared = writeBackgroundScript(command, cwd);
+    script = prepared.script;
+    kickoff = prepared.kickoff;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { output: `Failed to write the background script: ${reason}`, isError: true, durationMs: Date.now() - t0 };
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let cliError = "";
+  try {
+    const res = await bbCliRunner(
+      ["terminal", "create", "--title", title, "--thread", ctx.threadId, "--json"],
+      BB_TERMINAL_CREATE_MS,
+    );
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } catch (err) {
+    cliError = err instanceof Error ? err.message : String(err);
+  }
+
+  if (cliError !== "") {
+    removeBackgroundScript(script);
+    return { output: `Failed to start a bb terminal session: ${cliError}`, isError: true, durationMs: Date.now() - t0 };
+  }
+
+  const created = extractJsonObject(stdout);
+  const terminalId = pickNonEmptyString(created?.id, asRecord(created?.terminal)?.id, created?.terminalId);
+  if (terminalId === null) {
+    removeBackgroundScript(script);
+    const raw = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n") || "(no output)";
+    return {
+      output: `bb did not report a terminal id; raw output:\n${truncateText(raw, 2000)}`,
+      isError: true,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  let sendError = "";
+  try {
+    const sent = await bbCliRunner(
+      ["terminal", "send", terminalId, "--text", kickoff, "--enter", "--json"],
+      BB_TERMINAL_SEND_MS,
+    );
+    const parsedSend = extractJsonObject(sent.stdout);
+    if (parsedSend?.ok === false) {
+      sendError =
+        pickNonEmptyString(asRecord(parsedSend.error)?.message, sent.stderr.trim()) ?? "unknown error";
+    }
+  } catch (err) {
+    sendError = err instanceof Error ? err.message : String(err);
+  }
+  if (sendError !== "") {
+    return {
+      output: [
+        `bb terminal ${terminalId} was created, but the command could not be sent: ${sendError}`,
+        `terminal=${terminalId}`,
+        `script=${script}`,
+        "",
+        `stop it with:  bb terminal stop ${terminalId}`,
+      ].join("\n"),
+      isError: false,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  await new Promise<void>((settleWait) => {
+    const timer = setTimeout(settleWait, BB_TERMINAL_READY_MS);
+    timer.unref?.();
+  });
+
+  let initial = "";
+  try {
+    const read = await bbCliRunner(
+      ["terminal", "output", terminalId, "--plain", "--tail-bytes", String(BB_TERMINAL_INITIAL_OUTPUT_BYTES)],
+      BB_TERMINAL_OUTPUT_MS,
+    );
+    initial = read.stdout.trim();
+  } catch {
+    // The session is running either way; the model can read the output itself.
+  }
+
+  const lines = [
+    "Started in a bb terminal session. bb owns it: it survives this turn, shows up in the thread's terminals, and can be stopped from BB.",
+    `terminal=${terminalId}`,
+    "",
+    `read the output with: bb terminal output ${terminalId} --plain --tail-bytes 4000`,
+    `stop it with:         bb terminal stop ${terminalId}`,
+    "",
+    "Output so far:",
+    initial.length > 0 ? truncateText(initial, BB_TERMINAL_INITIAL_OUTPUT_CHARS) : "(no output yet)",
+  ];
+  return { output: lines.join("\n"), isError: false, durationMs: Date.now() - t0 };
 }
 
 /**
@@ -1456,13 +1769,18 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
 
   const t0 = Date.now();
 
-  // The capability check costs a bb spawn, so only ask when the answer can
-  // change the outcome: an omission or `false` never runs a job.
+  // The capability checks cost a bb spawn each, so only ask when the answer can
+  // change the outcome: an omission or `false` never runs a job, and `true` only
+  // needs the terminal answer when a job is out of reach.
+  const jobAvailable =
+    args.background === true || args.background === "job" ? await terminalJobAvailable() : false;
+  const terminalNeeded =
+    args.background === "terminal" || (args.background === true && !jobAvailable);
   const resolution = resolveBackgroundTarget({
     requested: args.background,
     platform: process.platform,
-    jobAvailable:
-      args.background === true || args.background === "job" ? await terminalJobAvailable() : false,
+    jobAvailable,
+    terminalAvailable: terminalNeeded ? await terminalAvailable() : false,
   });
   if ("error" in resolution) {
     return {
@@ -1475,6 +1793,23 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
 
   if (resolution.target === "job") {
     const started = await startTerminalJob(command, runCwd, ctx);
+    return {
+      output: started.output,
+      isError: started.isError,
+      readOnly: false,
+      uiItem: {
+        type: "command",
+        command,
+        cwd: runCwd,
+        exitCode: started.isError ? 1 : 0,
+        durationMs: started.durationMs,
+        aggregatedOutput: started.output,
+      },
+    };
+  }
+
+  if (resolution.target === "terminal") {
+    const started = await startBbTerminal(command, runCwd, ctx);
     return {
       output: started.output,
       isError: started.isError,

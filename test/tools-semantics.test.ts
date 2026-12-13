@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,8 +7,10 @@ import {
   bbSupportsTerminalJob,
   executeToolCall,
   resetBbCliProbeForTests,
+  resetBbCommandCacheForTests,
   resolveAutoBackgroundMs,
   resolveBackgroundTarget,
+  runBbCliForTests,
   setBbCliRunnerForTests,
   type ToolRunContext,
 } from "../src/tools.js";
@@ -324,6 +326,10 @@ describe("bash", () => {
     return raw === undefined ? null : Number(raw);
   }
 
+  afterEach(() => {
+    resetBbCliProbeForTests();
+  });
+
   it("reports a non-zero exit code with the command output", async () => {
     const cwd = makeTempDir();
     const out = await executeToolCall(
@@ -370,6 +376,11 @@ describe("bash", () => {
   it("returns at once with a pid and a log file when background: true", async () => {
     const cwd = makeTempDir();
     let pid: number | null = null;
+    // Pin "nothing can track this": without a usable terminal job or `bb
+    // terminal`, `background: true` is the detached path. A host that does have
+    // `bb terminal` would otherwise hand the command to a session (the cases in
+    // `bash terminal sessions` cover that).
+    setBbCliRunnerForTests(async () => ({ stdout: "", stderr: "" }));
     try {
       const t0 = Date.now();
       const out = await executeToolCall("bash", { command: forever, background: true }, makeContext(cwd));
@@ -541,6 +552,73 @@ describe("resolveBackgroundTarget", () => {
     expect("error" in res).toBe(true);
     if ("error" in res) expect(res.error).toContain("does not support Windows");
   });
+
+  const resolveTerminal = (
+    requested: unknown,
+    jobAvailable: boolean,
+    terminalAvailable: boolean,
+    platform: NodeJS.Platform = "win32",
+  ) => resolveBackgroundTarget({ requested, platform, jobAvailable, terminalAvailable });
+
+  it("tracks background: true as a terminal session when no job is available", () => {
+    expect(resolveTerminal(true, false, true)).toEqual({ target: "terminal" });
+    // A job still wins: it reports completion to the thread.
+    expect(resolveTerminal(true, true, true)).toEqual({ target: "job" });
+  });
+
+  it("detaches background: true when neither a job nor a terminal is available", () => {
+    expect(resolveTerminal(true, false, false)).toEqual({ target: "detached" });
+    expect(resolveTerminal(true, false, false, "linux")).toEqual({ target: "detached" });
+  });
+
+  it("keeps an explicit terminal request when bb has terminal sessions", () => {
+    expect(resolveTerminal("terminal", false, true)).toEqual({ target: "terminal" });
+    expect(resolveTerminal("terminal", true, true)).toEqual({ target: "terminal" });
+  });
+
+  it("errors when a terminal is demanded and bb has no terminal sessions", () => {
+    const res = resolveTerminal("terminal", false, false);
+    expect("error" in res).toBe(true);
+    if (!("error" in res)) return;
+    expect(res.error).toContain("terminal");
+    expect(res.error).toContain('background: "detached"');
+  });
+
+  it("names terminal among the accepted values", () => {
+    const res = resolve("yes", true);
+    expect("error" in res).toBe(true);
+    if ("error" in res) expect(res.error).toContain('"terminal"');
+  });
+});
+
+describe("resolveBbCommand", () => {
+  const original = process.env.BB_CCAPI_BB_BIN;
+
+  afterEach(() => {
+    if (original === undefined) delete process.env.BB_CCAPI_BB_BIN;
+    else process.env.BB_CCAPI_BB_BIN = original;
+    resetBbCommandCacheForTests();
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "launches a .cmd wrapper through node so the argv array survives",
+    async () => {
+      const dir = makeTempDir();
+      writeFileSync(join(dir, "fake-bb.mjs"), "console.log(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+      const wrapper = join(dir, "fake-bb.cmd");
+      // The wrapper bb ships looks exactly like this: cmd.exe would rewrite the
+      // arguments, so the launch has to be `node <script>` with shell: false.
+      writeFileSync(wrapper, '@echo off\r\nnode "%~dp0fake-bb.mjs" %*\r\n', "utf8");
+      process.env.BB_CCAPI_BB_BIN = wrapper;
+      resetBbCommandCacheForTests();
+
+      const args = ["terminal", "create", "--thread", "t1", "--json"];
+      const res = await runBbCliForTests(args, 20_000);
+      expect(res.stderr).toBe("");
+      expect(JSON.parse(res.stdout.trim())).toEqual(args);
+    },
+    30_000,
+  );
 });
 
 describe("bash terminal jobs", () => {
@@ -610,7 +688,7 @@ describe("bash terminal jobs", () => {
     const out = await executeToolCall("bash", { command: "echo hi", background: "yes" }, makeContext(makeTempDir()));
 
     expect(out.isError).toBe(true);
-    expect(out.output).toContain('background must be true, false, "job", or "detached"');
+    expect(out.output).toContain('background must be true, false, "job", "terminal", or "detached"');
     expect(calls).toHaveLength(0);
   });
 
@@ -623,6 +701,124 @@ describe("bash terminal jobs", () => {
 
     expect(await bbSupportsTerminalJob()).toBe(false);
     expect(calls).toBe(0);
+  });
+});
+
+describe("bash terminal sessions", () => {
+  type CliCall = { stdout: string; stderr: string };
+  const scriptDir = join(tmpdir(), "bb-ccapi-bg");
+
+  /** Answers the `terminal --help` probe, then hands every other call to `onCall`. */
+  function installFakeCli(onCall: (args: string[]) => CliCall): string[][] {
+    const calls: string[][] = [];
+    setBbCliRunnerForTests(async (args) => {
+      calls.push(args);
+      if (args[0] === "terminal" && args[1] === "--help") {
+        return {
+          stdout:
+            "Usage: bb terminal [options] [command]\n\nCommands:\n  list [options]                         List terminal sessions\n  create|start [options] [command...]    Create a terminal session\n",
+          stderr: "",
+        };
+      }
+      return onCall(args);
+    });
+    return calls;
+  }
+
+  /** The command line typed into the terminal, which is how the script is started. */
+  function sentText(calls: string[][]): string {
+    const send = calls.find((call) => call[0] === "terminal" && call[1] === "send");
+    expect(send).toBeDefined();
+    const index = send?.indexOf("--text") ?? -1;
+    const text = send?.[index + 1] ?? "";
+    expect(index).toBeGreaterThanOrEqual(0);
+    return text;
+  }
+
+  afterEach(() => {
+    resetBbCliProbeForTests();
+  });
+
+  it("starts the command in a bb terminal session and reports its id", async () => {
+    const cwd = makeTempDir();
+    const calls = installFakeCli((args) => {
+      if (args[1] === "create") return { stdout: '{"id":"term_1"}', stderr: "" };
+      if (args[1] === "send") return { stdout: '{"ok":true}', stderr: "" };
+      return { stdout: "probe-marker\n", stderr: "" };
+    });
+    let script = "";
+    try {
+      const out = await executeToolCall(
+        "bash",
+        { command: "echo probe-marker", background: "terminal" },
+        makeContext(cwd),
+      );
+
+      expect(out.isError).toBe(false);
+      expect(out.output).toContain("Started in a bb terminal session");
+      expect(out.output).toContain("terminal=term_1");
+      expect(out.output).toContain("bb terminal output term_1 --plain");
+      expect(out.output).toContain("bb terminal stop term_1");
+      expect(out.output).toContain("probe-marker");
+      expect(out.uiItem).toMatchObject({ type: "command", command: "echo probe-marker", exitCode: 0 });
+
+      // create names the thread and asks for JSON; send carries a script path, so
+      // the command text never has to survive a shell line or an argv list.
+      const create = calls.find((call) => call[0] === "terminal" && call[1] === "create");
+      expect(create).toContain("--thread");
+      expect(create).toContain("thr_tools");
+      expect(create).toContain("--json");
+
+      const text = sentText(calls);
+      expect(text.startsWith(process.platform === "win32" ? "powershell.exe" : "/bin/bash")).toBe(true);
+      script = /"([^"]+)"$/.exec(text)?.[1] ?? "";
+      expect(resolve(script).startsWith(resolve(scriptDir))).toBe(true);
+      expect(existsSync(script)).toBe(true);
+      const body = readFileSync(script, "utf8");
+      expect(body).toContain("echo probe-marker");
+      expect(body).toContain(cwd);
+      // No command line: only a single script path is passed to the shell.
+      expect(text).not.toContain("echo probe-marker");
+    } finally {
+      if (script !== "" && existsSync(script)) rmSync(script);
+    }
+  }, 20_000);
+
+  it("fails the call when bb reports no terminal id, leaving no script behind", async () => {
+    const before = new Set(existsSync(scriptDir) ? readdirSync(scriptDir) : []);
+    const calls = installFakeCli(() => ({ stdout: '{"ok":false,"error":{"message":"nope"}}', stderr: "" }));
+    const out = await executeToolCall(
+      "bash",
+      { command: "echo hi", background: "terminal" },
+      makeContext(makeTempDir()),
+    );
+
+    expect(out.isError).toBe(true);
+    expect(out.output).toContain("did not report a terminal id");
+    expect(out.output).toContain('{"ok":false,"error":{"message":"nope"}}');
+    expect(out.uiItem).toMatchObject({ type: "command", exitCode: 1 });
+    // Nothing was started, so nothing should be sent into a terminal, and the
+    // script that would have run in it is not left in the temp directory.
+    expect(calls.some((call) => call[1] === "send")).toBe(false);
+    const after = existsSync(scriptDir) ? readdirSync(scriptDir) : [];
+    expect(after.filter((file) => !before.has(file))).toEqual([]);
+  });
+
+  it("reports an explicit terminal request as an error when bb cannot do it", async () => {
+    const calls: string[][] = [];
+    setBbCliRunnerForTests(async (args) => {
+      calls.push(args);
+      return { stdout: "Usage: bb terminal [options]\n", stderr: "" };
+    });
+    const out = await executeToolCall(
+      "bash",
+      { command: "echo hi", background: "terminal" },
+      makeContext(makeTempDir()),
+    );
+
+    expect(out.isError).toBe(true);
+    expect(out.output).toContain('background: "detached"');
+    expect(calls).toEqual([["terminal", "--help"]]);
   });
 });
 
