@@ -21,6 +21,7 @@ import {
   type ThreadDelta,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { describeError, logWarn } from "./log.js";
+import { threadChildEnv } from "./thread-env.js";
 import type { BbCliRunResult, ToolRunContext } from "./tools.js";
 
 /**
@@ -507,9 +508,13 @@ export function resetBackgroundProbeForTests(): void {
  * module: a static import back would be a cycle, and the runner has to stay the
  * one tools.ts exposes (and the test hook replaces).
  */
-async function callBbCli(args: string[], timeoutMs: number): Promise<BbCliRunResult> {
+async function callBbCli(
+  args: string[],
+  timeoutMs: number,
+  threadId: string | null = null,
+): Promise<BbCliRunResult> {
   const { runBbCli } = await import("./tools.js");
-  return runBbCli(args, timeoutMs);
+  return runBbCli(args, timeoutMs, threadId);
 }
 
 /** Asks the CLI once whether it can create terminal sessions. */
@@ -644,6 +649,7 @@ async function createTerminal(task: BackgroundTask): Promise<string> {
   const res = await callBbCli(
     ["terminal", "create", "--title", task.description, "--thread", task.threadId, "--json"],
     TERMINAL_CREATE_MS,
+    task.threadId,
   );
   const parsed = readJsonPayload(res.stdout);
   const terminalId = pickString(parsed?.id, asRecord(parsed?.terminal)?.id, parsed?.terminalId);
@@ -653,10 +659,11 @@ async function createTerminal(task: BackgroundTask): Promise<string> {
   return terminalId;
 }
 
-async function sendToTerminal(terminalId: string, text: string): Promise<void> {
+async function sendToTerminal(terminalId: string, text: string, threadId: string | null): Promise<void> {
   const res = await callBbCli(
     ["terminal", "send", terminalId, "--text", text, "--enter", "--json"],
     TERMINAL_SEND_MS,
+    threadId,
   );
   const parsed = readJsonPayload(res.stdout);
   if (parsed !== null && parsed.ok === false) {
@@ -665,9 +672,9 @@ async function sendToTerminal(terminalId: string, text: string): Promise<void> {
   }
 }
 
-async function stopTerminal(terminalId: string): Promise<void> {
+async function stopTerminal(terminalId: string, threadId: string | null): Promise<void> {
   try {
-    await callBbCli(["terminal", "stop", terminalId, "--json"], TERMINAL_STOP_MS);
+    await callBbCli(["terminal", "stop", terminalId, "--json"], TERMINAL_STOP_MS, threadId);
   } catch (error) {
     // The session may already be gone; there is nothing left to clean up.
     logWarn(`bb terminal ${terminalId} could not be stopped: ${describeError(error)}`);
@@ -701,7 +708,7 @@ async function spawnDetached(task: BackgroundTask): Promise<{ pid: number | null
   try {
     child = spawn(file, args, {
       cwd: task.cwd,
-      env: process.env,
+      env: threadChildEnv(task.threadId),
       windowsHide: true,
       // Its own process group: stopping the task kills the tree, not one shell.
       detached: true,
@@ -786,10 +793,10 @@ export async function startBackgroundTask(args: {
   if (mechanism === "terminal") {
     try {
       task.terminalId = await createTerminal(task);
-      await sendToTerminal(task.terminalId, kickoffFor(scriptPath, process.platform));
+      await sendToTerminal(task.terminalId, kickoffFor(scriptPath, process.platform), task.threadId);
     } catch (error) {
       // Nothing is running, and a half-made terminal must not be left behind.
-      if (task.terminalId !== undefined) await stopTerminal(task.terminalId);
+      if (task.terminalId !== undefined) await stopTerminal(task.terminalId, task.threadId);
       removeScript(scriptPath);
       throw error;
     }
@@ -867,10 +874,15 @@ interface TerminalRead {
   gone: boolean;
 }
 
-async function readTerminalOutput(terminalId: string, sinceSeq: number): Promise<TerminalRead | null> {
+async function readTerminalOutput(
+  terminalId: string,
+  sinceSeq: number,
+  threadId: string | null,
+): Promise<TerminalRead | null> {
   const res = await callBbCli(
     ["terminal", "output", terminalId, "--json", "--since-seq", String(sinceSeq)],
     TERMINAL_OUTPUT_MS,
+    threadId,
   );
   const parsed = readJsonPayload(res.stdout);
   if (parsed === null) return null;
@@ -914,7 +926,7 @@ async function pollTask(task: BackgroundTask): Promise<void> {
 
   if (task.mechanism === "terminal") {
     if (task.terminalId === undefined) return;
-    const read = await readTerminalOutput(task.terminalId, cursor.seq);
+    const read = await readTerminalOutput(task.terminalId, cursor.seq, task.threadId);
     if (read === null) return;
     if (read.gone) {
       await settleTask(task, { kind: "interrupted" });
@@ -1033,7 +1045,7 @@ async function settleTask(
   cursors.delete(task.id);
   scanners.delete(task.id);
   if (options.stopTerminalFirst !== false && task.terminalId !== undefined) {
-    await stopTerminal(task.terminalId);
+    await stopTerminal(task.terminalId, task.threadId);
   }
   const exitCode = reason.kind === "exit" ? reason.exitCode : null;
   task.exitCode = exitCode;
@@ -1075,7 +1087,7 @@ export async function stopBackgroundTask(threadId: string, id: string): Promise<
   stopping.add(id);
   try {
     if (task.mechanism === "terminal") {
-      if (task.terminalId !== undefined) await stopTerminal(task.terminalId);
+      if (task.terminalId !== undefined) await stopTerminal(task.terminalId, task.threadId);
     } else if (task.pid !== undefined) {
       killProcessTree(task.pid);
     }

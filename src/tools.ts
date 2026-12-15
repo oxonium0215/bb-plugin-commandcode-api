@@ -26,6 +26,7 @@ import {
 } from "./background.js";
 import { describeError } from "./log.js";
 import { mcpManager } from "./mcp/manager.js";
+import { threadChildEnv } from "./thread-env.js";
 import { inferImageMimeType, isImageFilePath, MAX_VISION_IMAGE_BYTES } from "./vision.js";
 
 export type PendingToolCallTracker = ReturnType<typeof createPendingToolCallTracker>;
@@ -746,12 +747,13 @@ function runSubprocess(
   cwd: string,
   timeoutMs: number,
   signal: AbortSignal,
+  threadId: string | null,
   onOutputDelta?: (text: string) => void,
 ): Promise<{ code: number | null; output: string; timedOut: boolean; aborted: boolean; spawnError: string }> {
   return new Promise((resolvePromise) => {
     const child = spawn(command, [...args], {
       cwd,
-      env: process.env,
+      env: threadChildEnv(threadId),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -843,6 +845,7 @@ function runBashSubprocess(
   cwd: string,
   timeoutMs: number,
   signal: AbortSignal,
+  threadId: string | null,
   onOutputDelta: ((text: string) => void) | undefined,
   promotion: {
     afterMs: number;
@@ -855,7 +858,7 @@ function runBashSubprocess(
   return new Promise((resolvePromise) => {
     const child = spawn(command, [...args], {
       cwd,
-      env: process.env,
+      env: threadChildEnv(threadId),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -999,7 +1002,11 @@ export interface BbCliRunResult {
   stderr: string;
 }
 
-type BbCliRunner = (args: string[], timeoutMs: number) => Promise<BbCliRunResult>;
+/**
+ * `threadId` is the thread the call is made for: the child gets `BB_THREAD_ID`
+ * so `bb` answers as the same thread its skills assume. Fakes may ignore it.
+ */
+type BbCliRunner = (args: string[], timeoutMs: number, threadId?: string | null) => Promise<BbCliRunResult>;
 
 /** How to launch the bb CLI so an argv array reaches it intact. */
 export interface BbCommand {
@@ -1101,7 +1108,7 @@ function detectBbCommand(): BbCommand {
  * exit code is not surfaced on purpose: bb can fail an assertion after a clean
  * run and still exit non-zero, so every caller reads the payload instead.
  */
-const defaultBbCliRunner: BbCliRunner = (args, timeoutMs) =>
+const defaultBbCliRunner: BbCliRunner = (args, timeoutMs, threadId = null) =>
   new Promise<BbCliRunResult>((settle) => {
     let stdout = "";
     let stderr = "";
@@ -1115,7 +1122,7 @@ const defaultBbCliRunner: BbCliRunner = (args, timeoutMs) =>
     try {
       const cmd = resolveBbCommand();
       child = spawn(cmd.file, [...cmd.argv, ...args], {
-        env: process.env,
+        env: threadChildEnv(threadId),
         windowsHide: true,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
@@ -1165,8 +1172,12 @@ export function resetBbCliProbeForTests(): void {
  * The bb CLI as an argv array, shared by the capability probes and the
  * background tasks that start and read bb terminal sessions.
  */
-export function runBbCli(args: string[], timeoutMs: number): Promise<BbCliRunResult> {
-  return bbCliRunner(args, timeoutMs);
+export function runBbCli(
+  args: string[],
+  timeoutMs: number,
+  threadId: string | null = null,
+): Promise<BbCliRunResult> {
+  return bbCliRunner(args, timeoutMs, threadId);
 }
 
 /**
@@ -1174,8 +1185,12 @@ export function runBbCli(args: string[], timeoutMs: number): Promise<BbCliRunRes
  * a fake. Exposed so a test can prove the launch command keeps an argv array
  * intact all the way to a process.
  */
-export function runBbCliForTests(args: string[], timeoutMs = 10_000): Promise<BbCliRunResult> {
-  return defaultBbCliRunner(args, timeoutMs);
+export function runBbCliForTests(
+  args: string[],
+  timeoutMs = 10_000,
+  threadId: string | null = null,
+): Promise<BbCliRunResult> {
+  return defaultBbCliRunner(args, timeoutMs, threadId);
 }
 
 async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Promise<ToolExecutionOutcome> {
@@ -1240,7 +1255,7 @@ async function execGrep(args: Record<string, unknown>, ctx: ToolRunContext): Pro
   };
 
   try {
-    const res = await runSubprocess("rg", rgArgs, ctx.cwd, 20_000, ctx.signal);
+    const res = await runSubprocess("rg", rgArgs, ctx.cwd, 20_000, ctx.signal, ctx.threadId);
     // A spawn failure (rg not installed) used to look like "no matches"; fall through instead.
     if (!res.spawnError && (res.code === 0 || res.code === 1)) {
       const lines = res.output ? res.output.split(/\r?\n/).slice(0, maxResults) : [];
@@ -1384,6 +1399,7 @@ async function execBash(args: Record<string, unknown>, ctx: ToolRunContext): Pro
     runCwd,
     timeoutMs,
     ctx.signal,
+    ctx.threadId,
     ctx.onOutputDelta,
     promoteAfterMs > 0
       ? { afterMs: promoteAfterMs, logPath, command, threadId: ctx.threadId, startedAt: t0 }
