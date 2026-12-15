@@ -141,7 +141,7 @@ export type MachineStatus = "ready" | "no-key" | "offline";
 
 export interface MachineSegment {
   name: string;
-  /** `✓ shared`, `✕ no key · cmd login` or `✕ no key`, or `offline`. */
+  /** `✓ keys`, `✕ no keys · cmd login` or `✕ no keys`, or `offline`. */
   detail: string;
   status: MachineStatus;
   /** The machine whose state the account list reports on. */
@@ -149,10 +149,11 @@ export interface MachineSegment {
 }
 
 /**
- * One segment per machine, saying what it can serve with: `shared` when the
- * shared account list holds a key that is not cooling down there. The machine's
- * own `~/.commandcode/auth.json` is not a way to serve a turn — the key has to
- * be imported into the list first — so it is reported after the verdict rather
+ * One segment per machine, saying what it can serve with: `keys` when the
+ * shared account list holds a key that is not cooling down there, because keys
+ * are the thing the reader adds and imports. The machine's own
+ * `~/.commandcode/auth.json` is not a way to serve a turn — the key has to be
+ * imported into the list first — so it is reported after the verdict rather
  * than counted as one.
  */
 export function describeMachineSegments(hosts: ReadonlyArray<HostViewLike>): MachineSegment[] {
@@ -161,11 +162,11 @@ export function describeMachineSegments(hosts: ReadonlyArray<HostViewLike>): Mac
       return { name: host.name, detail: "offline", status: "offline", primary: host.isPrimary };
     }
     if (host.readyCount > 0) {
-      return { name: host.name, detail: "✓ shared", status: "ready", primary: host.isPrimary };
+      return { name: host.name, detail: "✓ keys", status: "ready", primary: host.isPrimary };
     }
     return {
       name: host.name,
-      detail: host.localAuthPresent ? "✕ no key · cmd login" : "✕ no key",
+      detail: host.localAuthPresent ? "✕ no keys · cmd login" : "✕ no keys",
       status: "no-key",
       primary: host.isPrimary,
     };
@@ -189,7 +190,7 @@ export function describeMachineOption(host: HostView): string {
 /**
  * The rows the settings list draws from the shared list. `auth-file` is not one
  * of them: that key belongs to a machine rather than to the list, so the
- * screen's `This machine` section reports it — and offers to import it —
+ * screen's `Machine state` section reports it — and offers to import it —
  * instead of drawing the same key twice.
  */
 export function poolAccountRows(accounts: ReadonlyArray<AccountView>): AccountView[] {
@@ -199,7 +200,7 @@ export function poolAccountRows(accounts: ReadonlyArray<AccountView>): AccountVi
 /**
  * What one row of that list says about the key itself, as opposed to what one
  * machine reports about using it. How long a cooldown still runs is that
- * machine's own business and is drawn by `This machine`; a key the gateway
+ * machine's own business and is drawn by `Machine state`; a key the gateway
  * rejected is rejected everywhere, and a disabled key is disabled everywhere, so
  * those two are the whole of the list's own state.
  */
@@ -228,7 +229,7 @@ export function describeAccountRow(account: {
  */
 export type LocalLoginState = "present" | "missing";
 
-/** The `cmd login` row of the Settings `This machine` section. */
+/** The `cmd login` row of the Settings `Machine state` section. */
 export interface LocalLoginRow {
   state: LocalLoginState;
   label: string | null;
@@ -280,7 +281,7 @@ export interface MachineStateRows {
 }
 
 /**
- * The `This machine` section's three rows, ready to print. A machine that never
+ * The `Machine state` section's three rows, ready to print. A machine that never
  * answered has no state to report, so the caller gets empty rows and an empty
  * `serving` instead of a list of keys that belong to some other machine.
  */

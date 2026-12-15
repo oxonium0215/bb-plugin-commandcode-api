@@ -38,18 +38,18 @@ const btnPrimary = `${btnBase} h-7 bg-foreground px-3 text-background hover:bg-f
 const btnGhost = `${btnBase} h-7 px-2 text-muted-foreground hover:bg-accent hover:text-foreground`;
 const inputCls =
   "flex h-8 w-full rounded-md border border-input bg-background px-2.5 py-1 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
-/** `serving` / `cmd login` and the rest of the machine's state, in one grid. */
+/** `in use` / `cmd login` and the rest of the machine's state, in one grid. */
 const rowGrid = "grid grid-cols-[76px_1fr] items-baseline gap-x-3 gap-y-1.5 text-xs";
 
 type AccountsRpc = ReturnType<typeof useRpc<typeof serverRpcContract>>;
 
 /**
- * What the three settings sections read. The three are registered separately
- * and bb mounts each of them on its own, so a per-component hook would ask the
- * server for the same payload three times on every change. The snapshot lives
- * at module scope instead: the first section to render attaches the RPC client,
- * every section reads the same snapshot, and refreshes that land together share
- * one request.
+ * What both settings sections read. The two are registered separately and bb
+ * mounts each of them on its own, so a per-component hook would ask the server
+ * for the same payload twice on every change. The snapshot lives at module
+ * scope instead: the first section to render attaches the RPC client, every
+ * section reads the same snapshot, and refreshes that land together share one
+ * request.
  */
 interface AccountsSnapshot {
   state: AccountsStatePayload | null;
@@ -131,7 +131,7 @@ async function load(): Promise<void> {
   if (snapshot.pinnedHostId !== pinnedHostId) await load();
 }
 
-/** Sections that refresh in the same tick wait on one request, not three. */
+/** Sections that refresh in the same tick wait on one request, not two. */
 function refresh(): Promise<void> {
   inFlight ??= load().finally(() => {
     inFlight = null;
@@ -207,7 +207,10 @@ function reportedMachine(payload: AccountsStatePayload | null): HostView | null 
   return payload?.hosts.find((host) => host.id === stateHost.id) ?? null;
 }
 
-/** The shared list: the keys every machine can serve a turn with. */
+/**
+ * The shared list: the keys every machine can serve a turn with, and the fold at
+ * its end for the knobs the server keeps once for all of them.
+ */
 function AccountsSection() {
   const { rpc, state, loading, busy, withBusy, applyNext } = useAccountsState();
 
@@ -217,8 +220,9 @@ function AccountsSection() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState("");
   const [editApiKey, setEditApiKey] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  // `auth-file` is a machine's own login, reported by `This machine`; the
+  // `auth-file` is a machine's own login, reported by `Machine state`; the
   // shared list draws the keys it actually holds.
   const rows = useMemo(() => poolAccountRows(state?.accounts ?? []), [state]);
   // Only stored keys have an order to change; env keys are read-only and trail
@@ -476,16 +480,43 @@ function AccountsSection() {
           })}
         </ul>
       )}
+
+      {/* Folded away: these knobs are the server's, not this machine's, and no
+          turn on this screen needs them. */}
+      <div className="border-t border-border pt-2 text-xs">
+        <button
+          type="button"
+          className="flex w-full cursor-pointer items-center justify-between py-1.5 font-medium text-muted-foreground hover:text-foreground"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((v) => !v)}
+        >
+          <span>Advanced</span>
+          {/* One glyph, folded: `ChevronDown` is already drawn elsewhere in this
+              screen, so the collapsed state is that same icon turned upright
+              rather than a second name that may not resolve. */}
+          <BbIcon
+            name="ChevronDown"
+            className={`size-3.5 transition-transform ${advancedOpen ? "" : "-rotate-90"}`}
+          />
+        </button>
+        {advancedOpen && (
+          <div className="pt-2">
+            <AdvancedSection />
+          </div>
+        )}
+      </div>
     </div>
   );
 }
 
 /**
- * One machine's own state, plus the one thing it can still do about it: copy
- * its `cmd login` key into the shared list. Nothing here is a setting, so
- * nothing here travels between machines.
+ * The state of the machine the picker points at, plus the one thing that machine
+ * can still do about it: copy its `cmd login` key into the shared list. Nothing
+ * here is a setting, so nothing here travels between machines. The section is
+ * named for the state it reports rather than for "this machine", because the
+ * picker can point at another one.
  */
-function ThisMachineSection() {
+function MachineStateSection() {
   const { rpc, state, busy, now, roster, pinnedHostId, selectHost, refetch, withBusy, applyNext } =
     useAccountsState();
 
@@ -521,7 +552,6 @@ function ThisMachineSection() {
           only way to re-read plans and usage, so it is here even for one
           machine. */}
       <div className="flex items-center gap-2">
-        <span className="shrink-0 text-xs font-medium text-foreground">Machine</span>
         {roster.length > 1 ? (
           <select
             className="h-7 max-w-[320px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
@@ -558,7 +588,7 @@ function ThisMachineSection() {
 
       {machine !== null && state !== null && (
         <div className={rowGrid}>
-          <span className="text-muted-foreground">serving</span>
+          <span className="text-muted-foreground">in use</span>
           <span className="text-foreground">{machineState.serving ?? "—"}</span>
 
           <span className="text-muted-foreground">cmd login</span>
@@ -855,12 +885,7 @@ export default definePluginApp((app) => {
   });
   app.slots.settingsSection({
     id: "this-machine",
-    title: "This machine",
-    component: ThisMachineSection,
-  });
-  app.slots.settingsSection({
-    id: "advanced",
-    title: "Advanced",
-    component: AdvancedSection,
+    title: "Machine state",
+    component: MachineStateSection,
   });
 });

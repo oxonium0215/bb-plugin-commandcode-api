@@ -24,7 +24,7 @@ Keys are tried from the top, and the first ready account serves the turn:
 | 1 | The account list in `Plugins > Command Code API`, top to bottom | Every machine and environment |
 | 2 | `COMMANDCODE_API_KEY` / `COMMANDCODE_API_KEYS` in an environment's env | That environment only |
 
-`~/.commandcode/auth.json` (`cmd login`) is not a source of its own. That file belongs to one machine, so its key joins the list only when the machine's `This machine` section imports it, and from then on it is tried like any other list entry.
+`~/.commandcode/auth.json` (`cmd login`) is not a source of its own. That file belongs to one machine, so its key joins the list only when the machine's `Machine state` section imports it, and from then on it is tried like any other list entry.
 
 What the plugin server holds, and so is the same on every machine:
 
@@ -37,19 +37,18 @@ What an environment holds:
 
 The provider status line reports which account would serve the next turn, where its key came from (`settings` or `this environment`), how much of the pool is ready, and how long the soonest cooldown still runs.
 
-Settings keeps the three questions apart, because three different things answer them:
+Settings keeps two things apart, because two different places answer for them:
 
-- `Accounts` — the shared list, in the order it is tried. Each row carries the label, the key preview, the plan badge, and its own controls (`↑` `↓` `✎` `✕`, `Test`, `Disable` / `Enable`). Env keys follow the stored ones and are read-only apart from `Test`. A disabled key is grayed out, a key the gateway rejected reads `invalid key`, and a cooldown never appears here: it belongs to one machine.
-- `This machine` — the machine taking the turn. The `Machine` row picks among two or more of them and names what each can serve (`shared + cmd login`, `cmd login`, `no key`, `offline`), with `Refresh` to re-read plans and usage. Below it: the account this machine would serve with, its `cmd login` file with `Import`, the keys cooling down there — each with `Reset`, plus one `Reset cooldowns` when several are — and any key rejected there.
-- `Advanced` — what the server keeps once for every machine: account selection, Vision model, gateway URL, HTTP/1.1 keep-alive, and the maximum steps per turn.
+- `Accounts` — the shared list, in the order it is tried. Each row carries the label, the key preview, the plan badge, and its own controls (`↑` `↓` `✎` `✕`, `Test`, `Disable` / `Enable`). Env keys follow the stored ones and are read-only apart from `Test`. A disabled key is grayed out, a key the gateway rejected reads `invalid key`, and a cooldown never appears here: it belongs to one machine. The fold at the end of the section, `Advanced`, holds what the server keeps once for every machine: account selection, Vision model, gateway URL, HTTP/1.1 keep-alive, and the maximum steps per turn. It starts closed.
+- `Machine state` — nothing here is a setting, only what the machine the picker points at reports. With two or more machines the picker at the top names what each can serve (`keys`, `no keys · cmd login`, `no keys`, `offline`), with `Refresh` to re-read plans and usage. Below it: the account `in use`, its `cmd login` file with `Import`, the keys cooling down there — each with `Reset`, plus one `Reset cooldowns` when several are — and any key rejected there.
 
-The account list is stored by the plugin server, so it is the same on every machine; what does not travel is a machine's `~/.commandcode/auth.json`, its active account, and its cooldowns. Those live in `account-state.json` in that machine's plugin data directory, which is why a `429` hit in one thread is still cooling down on the next one, and why the cooldown is shown under `This machine` rather than in the list. Importing a key is therefore what makes a `cmd login` usable elsewhere — and a key that should be usable from every machine belongs in the list.
+The account list is stored by the plugin server, so it is the same on every machine; what does not travel is a machine's `~/.commandcode/auth.json`, its active account, and its cooldowns. Those live in `account-state.json` in that machine's plugin data directory, which is why a `429` hit in one thread is still cooling down on the next one, and why the cooldown is shown under `Machine state` rather than in the list. Importing a key is therefore what makes a `cmd login` usable elsewhere — and a key that should be usable from every machine belongs in the list.
 
 ## CLI
 
 Two commands answer what the account list would otherwise need the settings screen for:
 
-- `bb commandcode-api status [--host <id-or-name>] [--json]` — the account pool, each account's cooldown, and which machine is serving turns right now.
+- `bb commandcode-api status [--host <id-or-name>] [--json]` — the account pool, each account's cooldown, and which machine is in use right now.
 - `bb commandcode-api reset [--account <fingerprint|label>] [--host <id-or-name>]` — clear cooldowns without opening settings.
 
 `--host` takes an id or a name; a machine that does not answer is reported as `offline` instead of failing the command, and `--json` prints the payload the settings screen renders.

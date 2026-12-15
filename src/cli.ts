@@ -272,7 +272,7 @@ export function registerCommandCodeCli(args: RegisterCommandCodeCliArgs): void {
         "The account list is shared by every machine; cooldowns and the `cmd login` file belong to one machine each.",
       commands: {
         status: cliCommand({
-          summary: "Show the account pool, its cooldowns, and the machine serving turns",
+          summary: "Show the account pool, its cooldowns, and the machine in use",
           options: {
             host: {
               type: "string",

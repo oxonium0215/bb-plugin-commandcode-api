@@ -518,8 +518,8 @@ describe("describeMachineSegments", () => {
       hostView({ name: "WSL-Ubuntu" }),
     ]);
     expect(segments.map((segment) => [segment.name, segment.detail, segment.status, segment.primary])).toEqual([
-      ["DESKTOP-36NR4UT", "✓ shared", "ready", true],
-      ["WSL-Ubuntu", "✕ no key", "no-key", false],
+      ["DESKTOP-36NR4UT", "✓ keys", "ready", true],
+      ["WSL-Ubuntu", "✕ no keys", "no-key", false],
     ]);
   });
 
@@ -527,13 +527,13 @@ describe("describeMachineSegments", () => {
     const [segment] = describeMachineSegments([
       hostView({ name: "LAPTOP-CUF47NVS", localAuthPresent: true, readyCount: 0 }),
     ]);
-    expect(segment.detail).toBe("✕ no key · cmd login");
+    expect(segment.detail).toBe("✕ no keys · cmd login");
     expect(segment.status).toBe("no-key");
   });
 
-  it("marks a machine with no key at all without adding advice", () => {
+  it("marks a machine with no keys at all without adding advice", () => {
     const [segment] = describeMachineSegments([hostView({ name: "WSL-Ubuntu" })]);
-    expect(segment.detail).toBe("✕ no key");
+    expect(segment.detail).toBe("✕ no keys");
     expect(segment.status).toBe("no-key");
   });
 });
@@ -557,22 +557,22 @@ function hostRow(overrides: Partial<HostView> = {}): HostView {
 }
 
 describe("describeMachineOption", () => {
-  it("names the shared list, not a login that still has to be imported", () => {
+  it("names the keys, not a login that still has to be imported", () => {
     expect(
       describeMachineOption(
         hostRow({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1, localAuthPresent: true }),
       ),
-    ).toBe("DESKTOP-36NR4UT · shared");
+    ).toBe("DESKTOP-36NR4UT · keys");
   });
 
-  it("says a machine with only its own login has no key, and names the login", () => {
+  it("says a machine with only its own login has no keys, and names the login", () => {
     expect(describeMachineOption(hostRow({ name: "LAPTOP-CUF47NVS", localAuthPresent: true }))).toBe(
-      "LAPTOP-CUF47NVS · no key · cmd login",
+      "LAPTOP-CUF47NVS · no keys · cmd login",
     );
   });
 
-  it("says a reachable machine has no key", () => {
-    expect(describeMachineOption(hostRow({ name: "WSL-Ubuntu" }))).toBe("WSL-Ubuntu · no key");
+  it("says a reachable machine has no keys", () => {
+    expect(describeMachineOption(hostRow({ name: "WSL-Ubuntu" }))).toBe("WSL-Ubuntu · no keys");
   });
 
   it("says a machine that did not answer is offline", () => {

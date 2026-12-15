@@ -9,7 +9,7 @@ Command Code API is an in-process provider plugin for BB. It connects to the Com
 - Checks `/v1/whoami`, `/v1/billing/subscriptions`, and `/v1/billing/credits` per key for detected plans, `5h` / `weekly` / `monthly` limits, and per-model account choice.
 - Routes image inputs and `read_file` image reads through the active chat model (`Same as text model`) or a configured Vision model.
 - Supports BB permission modes (`accept-edits`, `auto`, and `full`) and reports `input`, `cached`, `output`, and `reasoning` token counts.
-- Answers `bb commandcode-api status` (pool, cooldowns, serving machine) and `reset` (clear cooldowns) from a terminal.
+- Answers `bb commandcode-api status` (pool, cooldowns, machine in use) and `reset` (clear cooldowns) from a terminal.
 
 ## Accounts and environments
 
@@ -18,7 +18,7 @@ Keys are tried from the top, and the first ready account serves the turn:
 1. The account list in `Plugins > Command Code API`, top to bottom — every machine and environment.
 2. `COMMANDCODE_API_KEY` / `COMMANDCODE_API_KEYS` in an environment's env — that environment only.
 
-`~/.commandcode/auth.json` (`cmd login`) is not a source of its own: the file belongs to one machine, and `Import` in `This machine` copies its key into that list.
+`~/.commandcode/auth.json` (`cmd login`) is not a source of its own: the file belongs to one machine, and `Import` in `Machine state` copies its key into that list.
 
 Held by the plugin server, so the same on every machine: the account list, its order, and the selection strategy (contributed to every environment as `COMMANDCODE_ACCOUNTS` and `COMMANDCODE_ACCOUNT_STRATEGY`). A cooldown stays on the machine that recorded it, in `account-state.json`, so a `429` in one thread still cools down in the next.
 
@@ -26,11 +26,10 @@ Per environment: keys in that environment's env (appended after the list) and `C
 
 The provider status line reports which account would serve the next turn, where its key came from (`settings` or `this environment`), how much of the pool is ready, and the soonest cooldown left.
 
-Settings splits the three questions:
+Settings splits the two questions:
 
-- `Accounts` — the shared list, in the order it is tried: label, key preview, plan badge, and the row's own `↑` `↓` `✎` `✕`, `Test`, `Disable` / `Enable`. Env keys follow, read-only except for `Test`. A disabled key is grayed out, a rejected one reads `invalid key`, and a cooldown stays with the machine that recorded it.
-- `This machine` — the machine taking the turn: the account it would serve with, its `cmd login` file with `Import`, the keys cooling down there (each with `Reset`) or rejected there, and `Refresh` to re-read plans and usage. With two or more machines a `Machine` row picks one and names what each can serve (`shared + cmd login`, `cmd login`, `no key`, `offline`).
-- `Advanced` — what the server keeps once for every machine: account selection, Vision model, gateway URL, HTTP/1.1 keep-alive, maximum steps per turn.
+- `Accounts` — the shared list, in the order it is tried: label, key preview, plan badge, and the row's own `↑` `↓` `✎` `✕`, `Test`, `Disable` / `Enable`. Env keys follow, read-only except for `Test`. A disabled key is grayed out, a rejected one reads `invalid key`, and a cooldown stays with the machine that recorded it. The fold at its end (`Advanced`) holds what the server keeps once for every machine: account selection, Vision model, gateway URL, HTTP/1.1 keep-alive, maximum steps per turn.
+- `Machine state` — the machine the picker points at: the account `in use`, its `cmd login` file with `Import`, the keys cooling down there (each with `Reset`) or rejected there, and `Refresh` to re-read plans and usage. With two or more machines that row names what each can serve (`keys`, `no keys · cmd login`, `no keys`, `offline`).
 
 ## Configuration
 
