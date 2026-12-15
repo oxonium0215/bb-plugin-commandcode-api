@@ -10,6 +10,7 @@ import {
   type AccountStrategy,
 } from "./src/account-state.js";
 import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capabilities.js";
+import { registerCommandCodeCli, type CliCooldownReset } from "./src/cli.js";
 import {
   DEFAULT_BASE_URL,
   DEFAULT_MAX_TURNS,
@@ -698,6 +699,54 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  /**
+   * Forget cooldowns in the server's own bookkeeping and on every machine that
+   * should hear about it. `accounts_reset_cooldowns` and `bb commandcode-api
+   * reset` share this, so the CLI cannot drift from the settings screen.
+   */
+  async function resetAccountCooldowns(input: {
+    fingerprints?: readonly string[];
+    hostId?: string;
+  }): Promise<CliCooldownReset[]> {
+    if (input.fingerprints === undefined) {
+      serverFallbackRuntime.clear();
+    } else {
+      for (const fingerprint of input.fingerprints) {
+        serverFallbackRuntime.delete(fingerprint);
+      }
+    }
+
+    // `--host` narrows the fan-out to one machine; the settings screen asks
+    // every connected one.
+    const targets = (await listHosts()).filter((host) =>
+      input.hostId === undefined ? host.connected : host.id === input.hostId,
+    );
+    const perHost = input.fingerprints === undefined ? [undefined] : input.fingerprints;
+
+    const results = await Promise.all(
+      targets.map(async (host): Promise<CliCooldownReset> => {
+        if (!host.connected) return { id: host.id, name: host.name, reachable: false };
+        const settled = await Promise.allSettled(
+          perHost.map((fingerprint) =>
+            hostClient.call(
+              "reset_cooldowns",
+              fingerprint === undefined ? {} : { fingerprint },
+              { hostId: host.id, timeoutMs: 5_000 },
+            ),
+          ),
+        );
+        return {
+          id: host.id,
+          name: host.name,
+          reachable: settled.some((outcome) => outcome.status === "fulfilled"),
+        };
+      }),
+    );
+
+    bb.realtime.publish(ACCOUNTS_CHANGED, {});
+    return results;
+  }
+
   bb.providers.register({
     id: PROVIDER_ID,
     displayName: PROVIDER_DISPLAY_NAME,
@@ -855,20 +904,7 @@ export default async function plugin(bb: BbPluginApi) {
       return buildAccountsPayload();
     },
     accounts_reset_cooldowns: async (input) => {
-      if (input.fingerprint) {
-        serverFallbackRuntime.delete(input.fingerprint);
-      } else {
-        serverFallbackRuntime.clear();
-      }
-      const hostIds = await listConnectedHostIds();
-      await Promise.all(
-        hostIds.map((hostId) =>
-          hostClient
-            .call("reset_cooldowns", { fingerprint: input.fingerprint }, { hostId, timeoutMs: 5_000 })
-            .catch(() => null),
-        ),
-      );
-      bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      await resetAccountCooldowns(input.fingerprint ? { fingerprints: [input.fingerprint] } : {});
       return buildAccountsPayload();
     },
     accounts_test: async (input) => {
@@ -1000,6 +1036,18 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
   });
+
+  // The same two questions the settings screen answers, without opening it.
+  // `bb.cli` is absent on older servers; registration is inert, so nothing
+  // here runs — no host probe, no plan refresh — until a command is invoked.
+  if (typeof bb.cli?.register === "function") {
+    registerCommandCodeCli({
+      bb,
+      buildAccountsPayload,
+      listHosts,
+      resetCooldowns: resetAccountCooldowns,
+    });
+  }
 
   bb.rpc.register(
     providerUsageV1RpcContract,

@@ -41,6 +41,15 @@ Settings keeps the two scopes apart. `Accounts` is the shared list. A machine pi
 
 A different host has its own login and its own plugin data: `~/.commandcode/auth.json`, the settings account list, and `account-state.json` do not travel between machines, so each host needs its own keys. `cmd login` is per machine; a key that should be usable from every machine belongs in the shared list.
 
+## CLI
+
+Two commands answer what the account list would otherwise need the settings screen for:
+
+- `bb commandcode-api status [--host <id-or-name>] [--json]` — the account pool, each account's cooldown, and which machine is serving turns right now.
+- `bb commandcode-api reset [--account <fingerprint|label>] [--host <id-or-name>]` — clear cooldowns without opening settings.
+
+`--host` takes an id or a name; a machine that does not answer is reported as `offline` instead of failing the command, and `--json` prints the payload the settings screen renders.
+
 ## Screenshots
 
 ### Model selector
