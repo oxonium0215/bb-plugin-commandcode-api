@@ -207,17 +207,6 @@ function AccountsSettingsSection() {
   const stateHost = state?.stateHost ?? null;
   const machineRoster = hostRoster.length > 0 ? hostRoster : (state?.hosts ?? []);
   const machine = stateHost === null ? null : (state?.hosts.find((h) => h.id === stateHost.id) ?? null);
-  const machineLoginLabel = machine?.localAuthLabel ?? "cmd login";
-  // The active account is resolved to a label on the server, so a match here
-  // means this machine's own login is the one serving turns.
-  const activeHere =
-    machine !== null &&
-    machine.localAuthPresent &&
-    machine.activeLabel !== null &&
-    machine.activeLabel === machineLoginLabel;
-  const machinePlanLabel =
-    accounts.find((a) => a.source === "auth-file" && a.label === machineLoginLabel)?.planLabel ??
-    null;
   const machineSegments = describeMachineSegments(machineRoster);
 
   return (
@@ -489,60 +478,6 @@ function AccountsSettingsSection() {
 
       {state && (
         <div className="space-y-2 border-t border-border pt-3 text-xs">
-          <span className="font-medium text-foreground">This machine</span>
-
-          {stateHost === null ? (
-            <p className="text-[11px] text-muted-foreground">no host reachable</p>
-          ) : (
-            <div className="flex flex-wrap items-baseline gap-2">
-              <span className="font-medium text-foreground">cmd login</span>
-              <span className="font-mono text-[11px] text-muted-foreground">
-                ~/.commandcode/auth.json
-              </span>
-              {machinePlanLabel !== null && (
-                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                  {machinePlanLabel}
-                </span>
-              )}
-              {machine?.localAuthLabel != null && (
-                <span className="text-[11px] text-muted-foreground">{machine.localAuthLabel}</span>
-              )}
-              <span className="text-[11px] text-muted-foreground">
-                {machine?.localAuthPresent ? "Present" : "Missing"}
-              </span>
-              {machine?.localAuthKeyPreview != null && (
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {machine.localAuthKeyPreview}
-                </span>
-              )}
-              {activeHere && (
-                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                  Active here
-                </span>
-              )}
-            </div>
-          )}
-
-          <label className="flex cursor-pointer items-center justify-between gap-2">
-            <span className="text-foreground">Use this machine's login</span>
-            <input
-              type="checkbox"
-              className="size-3.5 accent-foreground"
-              checked={state.includeLocalAuth}
-              disabled={busyId !== null}
-              onChange={(e) => {
-                void withBusy("include-local", async () => {
-                  applyNextState(
-                    await rpc.call("accounts_set_strategy", {
-                      strategy: state.strategy,
-                      includeLocalAuth: e.target.checked,
-                    }),
-                  );
-                });
-              }}
-            />
-          </label>
-
           {machineSegments.length > 1 && (
             <p className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
               <span className="font-medium text-foreground">Machines</span>
@@ -558,6 +493,35 @@ function AccountsSettingsSection() {
                 </span>
               ))}
             </p>
+          )}
+
+          {stateHost === null ? (
+            <p className="text-[11px] text-muted-foreground">no host reachable</p>
+          ) : (
+            <label className="flex cursor-pointer items-center justify-between gap-2">
+              <span className="flex items-baseline gap-2 text-foreground">
+                Use this machine's login
+                {machine?.localAuthPresent !== true && (
+                  <span className="text-[11px] font-normal text-muted-foreground">Missing</span>
+                )}
+              </span>
+              <input
+                type="checkbox"
+                className="size-3.5 accent-foreground"
+                checked={state.includeLocalAuth}
+                disabled={busyId !== null}
+                onChange={(e) => {
+                  void withBusy("include-local", async () => {
+                    applyNextState(
+                      await rpc.call("accounts_set_strategy", {
+                        strategy: state.strategy,
+                        includeLocalAuth: e.target.checked,
+                      }),
+                    );
+                  });
+                }}
+              />
+            </label>
           )}
         </div>
       )}

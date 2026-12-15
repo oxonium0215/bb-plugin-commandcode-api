@@ -9,6 +9,7 @@ Command Code API is an in-process provider plugin for BB. It connects to the Com
 - Checks `/v1/whoami`, `/v1/billing/subscriptions`, and `/v1/billing/credits` per key to show detected plans and `5h`, `weekly`, and `monthly` usage limits, and picks compatible accounts for each model.
 - Routes image inputs and `read_file` image reads through the active chat model (`Same as text model`) or a configured Vision model.
 - Supports BB permission modes (`accept-edits`, `auto`, and `full`) and reports `input`, `cached`, `output`, and `reasoning` token counts.
+- Answers `bb commandcode-api status` (the pool, its cooldowns, the machine serving turns) and `reset` (clear cooldowns) from a terminal.
 
 ## Accounts and environments
 
@@ -24,9 +25,7 @@ Per environment: keys put in that environment's env (appended after the account 
 
 The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the plan badge, `Active`, and any issue with its reason and remaining time.
 
-Settings keeps the two scopes apart. `Accounts` is the shared list; a machine picker at the top of the section appears once two or more machines are connected, and picking one re-reads that machine's state without touching the shared list. `This machine` shows the picked machine's `cmd login`, `Active here` when that login serves turns, and the `Use this machine's login` toggle; with two or more machines a `Machines` line marks each host `✓ shared`, `✓ cmd login`, `✕ no key`, or `offline`.
-
-`cmd login` is per machine: a key that should serve every machine belongs in the shared list.
+Settings keeps the two scopes apart. `Accounts` is the shared list; a machine picker at the top appears once two or more machines are connected, and picking one re-reads that machine's state without touching the shared list. `Use this machine's login` pulls in that machine's `~/.commandcode/auth.json` and reads `Missing` when it is absent; with two or more machines a `Machines` line marks each host `✓ shared`, `✓ cmd login`, `✕ no key`, or `offline`.
 
 ## Configuration
 
@@ -39,4 +38,4 @@ COMMANDCODE_API_KEY=your_key
 COMMANDCODE_API_KEYS=key1,key2
 ```
 
-The `This machine` block holds the `cmd login` toggle and the `Machines` line. The Advanced section controls account selection (`Failover` or `Round-robin`), a custom gateway URL, HTTP/1.1 keep-alive enforcement, and maximum steps per turn.
+The `Use this machine's login` toggle and the `Machines` line sit above Advanced. The Advanced section controls account selection (`Failover` or `Round-robin`), a custom gateway URL, HTTP/1.1 keep-alive enforcement, and maximum steps per turn.
