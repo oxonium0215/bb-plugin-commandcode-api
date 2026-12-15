@@ -6,6 +6,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
+import { describeAccountIssue, describeAccountSource } from "./src/account-presentation";
 import type {
   AccountsStatePayload,
   AccountView,
@@ -15,34 +16,13 @@ import type {
 const ACCOUNTS_CHANGED = "accounts-changed";
 const BbIcon = experimental_Icon;
 
-function formatRemaining(targetMs: number | null, nowMs: number): string {
-  if (!targetMs || targetMs <= nowMs) return "0s";
-  const totalSec = Math.ceil((targetMs - nowMs) / 1000);
-  if (totalSec < 60) return `${totalSec}s`;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
-}
-
-function issueBadge(account: AccountView, nowMs: number): { label: string; cls: string } | null {
-  if (!account.enabled || account.status === "disabled") {
-    return { label: "Disabled", cls: "bg-muted text-muted-foreground" };
+/** Tone for an account's issue badge; the wording comes from describeAccountIssue. */
+function issueTone(account: AccountView): string {
+  if (!account.enabled || account.status === "disabled") return "bg-muted text-muted-foreground";
+  if (account.status === "unauthorized" || account.status === "exhausted") {
+    return "bg-destructive/15 text-destructive";
   }
-  if (account.status === "unauthorized") {
-    return { label: "Invalid key", cls: "bg-destructive/15 text-destructive" };
-  }
-  if (account.status === "exhausted") {
-    const rem = account.cooldownUntil ? ` ${formatRemaining(account.cooldownUntil, nowMs)}` : "";
-    return { label: `Exhausted${rem}`, cls: "bg-destructive/15 text-destructive" };
-  }
-  if (account.status === "cooldown") {
-    const rem = account.cooldownUntil ? ` ${formatRemaining(account.cooldownUntil, nowMs)}` : "";
-    return { label: `Cooldown${rem}`, cls: "bg-amber-500/15 text-amber-500" };
-  }
-  return null;
+  return "bg-amber-500/15 text-amber-500";
 }
 
 const btnBase =
@@ -241,18 +221,26 @@ function AccountsSettingsSection() {
         </button>
       </form>
 
+      {!loading && accounts.length > 0 && (
+        <p className="text-[11px] text-muted-foreground">
+          Tried from the top. This list is shared by every environment on this host; a key set in
+          one environment's env is added after it, and <code>cmd login</code> last.
+        </p>
+      )}
+
       {loading ? (
         <div className="rounded-lg border border-border bg-card px-4 py-5 text-center text-xs text-muted-foreground">
           Loading...
         </div>
       ) : accounts.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">
-          No API keys configured. Add one above or run <code>cmd login</code>.
+          No API keys yet. Add one above, set <code>COMMANDCODE_API_KEY</code> in an environment,
+          or run <code>cmd login</code>.
         </div>
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border bg-card">
           {accounts.map((account) => {
-            const issue = issueBadge(account, nowMs);
+            const issue = describeAccountIssue(account, nowMs);
             const guiIdx = guiAccountIds.indexOf(account.id);
             const isEditing = editingId === account.id;
             const metaParts: string[] = [];
@@ -280,9 +268,20 @@ function AccountsSettingsSection() {
                         {account.planLabel}
                       </span>
                     )}
+                    {account.isCurrentActive && (
+                      <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+                        Active
+                      </span>
+                    )}
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                      {describeAccountSource(account.source)}
+                    </span>
                     {issue && (
-                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${issue.cls}`}>
-                        {issue.label}
+                      <span
+                        className={`inline-block max-w-[280px] truncate rounded px-1.5 py-0.5 align-bottom text-[10px] font-medium ${issueTone(account)}`}
+                        title={issue}
+                      >
+                        {issue}
                       </span>
                     )}
                   </div>
@@ -310,7 +309,7 @@ function AccountsSettingsSection() {
                         </button>
                       </>
                     )}
-                    {issue && issue.label !== "Disabled" && (
+                    {issue !== null && account.enabled && account.status !== "disabled" && (
                       <button
                         type="button"
                         className={btnOutline}
@@ -554,7 +553,7 @@ function AccountsSettingsSection() {
               className="space-y-3 pt-2"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-foreground">Switching mode</span>
+                <span className="text-foreground">Account selection</span>
                 <select
                   className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                   value={state.strategy}
@@ -569,13 +568,15 @@ function AccountsSettingsSection() {
                     });
                   }}
                 >
-                  <option value="failover">Failover</option>
-                  <option value="round-robin">Round-robin</option>
+                  <option value="failover">Failover (top ready account)</option>
+                  <option value="round-robin">Round-robin (rotate)</option>
                 </select>
               </div>
 
               <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span className="text-foreground">Include ~/.commandcode/auth.json</span>
+                <span className="text-foreground">
+                  Also use the host's <code>cmd login</code> account
+                </span>
                 <input
                   type="checkbox"
                   className="size-3.5 accent-foreground"

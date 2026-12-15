@@ -10,6 +10,20 @@ Command Code API is an in-process provider plugin for BB. It connects to the Com
 - Routes image inputs and `read_file` image reads through the active chat model (`Same as text model`) or a configured Vision model.
 - Supports BB permission modes (`accept-edits`, `auto`, and `full`) and reports `input`, `cached`, `output`, and `reasoning` token counts.
 
+## Accounts and environments
+
+Keys are tried from the top, and the first ready account serves the turn:
+
+1. The account list in `Plugins > Command Code API`, top to bottom — every environment on this host.
+2. `COMMANDCODE_API_KEY` / `COMMANDCODE_API_KEYS` in an environment's env — that environment only.
+3. `~/.commandcode/auth.json` (`cmd login`), when the toggle below is on — every environment on this host.
+
+Host wide: the account list, its order, the selection strategy, the `cmd login` toggle (contributed to every environment as `COMMANDCODE_ACCOUNTS`, `COMMANDCODE_ACCOUNT_STRATEGY`, `COMMANDCODE_INCLUDE_LOCAL_AUTH`), and the cooldowns in `account-state.json`, so a key that hit a `429` in one thread is still cooling down in the next one.
+
+Per environment: keys put in that environment's env (appended after the account list) and env overrides such as `COMMANDCODE_ACCOUNT_STRATEGY` or `COMMANDCODE_INCLUDE_LOCAL_AUTH`. A different host has its own login, its own account list, and its own `account-state.json`.
+
+The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the plan badge, `Active`, the source, and any issue with its reason and remaining time.
+
 ## Configuration
 
 In Settings under `Plugins > Command Code API`, you can add API keys, test connections, check detected plans and usage limits, and set a Vision model.
@@ -21,4 +35,4 @@ COMMANDCODE_API_KEY=your_key
 COMMANDCODE_API_KEYS=key1,key2
 ```
 
-The Advanced section controls switching mode (`Failover` or `Round-robin`), importing `~/.commandcode/auth.json`, a custom gateway URL, HTTP/1.1 keep-alive enforcement, and maximum steps per turn.
+The Advanced section controls account selection (`Failover (top ready account)` or `Round-robin (rotate)`), whether the host's `cmd login` account is used, a custom gateway URL, HTTP/1.1 keep-alive enforcement, and maximum steps per turn.

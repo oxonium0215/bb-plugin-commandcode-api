@@ -5,7 +5,7 @@
 ## Features
 
 - Streams directly from BB's host bridge over a persistent HTTP/1.1 keep-alive pool (`undici`).
-- Accepts multiple API keys in Settings (`Plugins > Command Code API`) or from `COMMANDCODE_API_KEY` / `COMMANDCODE_API_KEYS` / `~/.commandcode/auth.json`. Keys rotate round-robin per step and fail over on `429` rate limits, exhausted quotas, or invalid credentials.
+- Accepts multiple API keys in Settings (`Plugins > Command Code API`) or from `COMMANDCODE_API_KEY` / `COMMANDCODE_API_KEYS` / `~/.commandcode/auth.json`. Keys rotate round-robin per step and fail over on `429` rate limits, exhausted quotas, or invalid credentials. Keys are tried in this order: the settings list (host wide), then the environment's own env keys, then `cmd login`; see [Accounts and environments](#accounts-and-environments).
 - Checks `/v1/whoami`, `/v1/billing/subscriptions`, and `/v1/billing/credits` per key to show detected tiers along with `5h`, `weekly`, and `monthly` usage limits, and prefers compatible accounts for each model.
 - Uses the active chat model for images when set to `Same as text model`, or routes image inputs (including `read_file` on images) to a configured Vision model.
 - Runs `read_file`, `write_file`, multi-hunk `edit_file`, `rg`-backed `grep`, `glob`, and `bash` inside the host process, alongside BB `dynamicTools`, `thread/resume`, `thread/fork`, and `plan` mode.
@@ -13,6 +13,30 @@
 - Uses the skills BB installs for the host: `skills/configure` hands over skill names, descriptions and roots, and the prompt lists them with the file to read, so skill bodies stay on disk until a request matches one.
 - Honours BB's `instructionMode`: `append` keeps this provider's base prompt and adds BB's instructions, `replace` lets BB's instructions stand in for the base.
 - Keeps long threads usable: once the retained history passes its character budget, the oldest complete turns are replaced by a model-written summary (what was asked, what changed, what is open) instead of being dropped. If that completion fails, the previous mechanical trim still applies, so a turn never depends on it.
+
+## Accounts and environments
+
+Keys are tried from the top, and the first ready account serves the turn:
+
+| Order | Source | Scope |
+|---|---|---|
+| 1 | The account list in `Plugins > Command Code API`, top to bottom | Every environment on this host |
+| 2 | `COMMANDCODE_API_KEY` / `COMMANDCODE_API_KEYS` in an environment's env | That environment only |
+| 3 | `~/.commandcode/auth.json` (`cmd login`), when the toggle below is on | Every environment on this host |
+
+What lives at the host level:
+
+- The account list, its order, the selection strategy (`Failover` / `Round-robin`), and the `cmd login` toggle. They are contributed to every environment through `COMMANDCODE_ACCOUNTS`, `COMMANDCODE_ACCOUNT_STRATEGY` and `COMMANDCODE_INCLUDE_LOCAL_AUTH`.
+- Cooldowns. `account-state.json` in the plugin data directory records the active account, the cooldown of each key, and the detected plans, so a key that hit a `429` in one thread is still cooling down in the next one.
+
+What lives at the environment level:
+
+- Keys put in that environment's env. They are appended after the account list, so the shared list always wins a tie.
+- Env overrides such as `COMMANDCODE_ACCOUNT_STRATEGY` or `COMMANDCODE_INCLUDE_LOCAL_AUTH` for an environment that should not follow the host settings.
+
+The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the same information: the plan badge, `Active`, the source, and the issue with its reason and remaining time.
+
+A different host has its own login and its own plugin data: `~/.commandcode/auth.json`, the settings account list, and `account-state.json` do not travel between machines, so each host needs its own keys.
 
 ## Screenshots
 

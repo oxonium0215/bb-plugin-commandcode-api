@@ -35,6 +35,7 @@ import {
   type ThreadDelta,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import { describePoolStatus } from "./src/account-presentation.js";
 import {
   AccountStateStore,
   ensureAccountPlans,
@@ -444,31 +445,28 @@ async function handleRequest(request: { id: string | number; method: string; par
     case BRIDGE_REQUEST_METHODS.providerHealth: {
       const parsed = providerMaintenanceParamsSchema.safeParse(request.params ?? {});
       if (!parsed.success) return sendZodError(request.id, request.method, parsed.error);
-      const {
-        pool,
-        acctStore,
-        now,
-        readyAccounts,
-        activeAcc,
-        activePlan,
-        uniquePlans,
-      } = await resolveMaintenanceAccountContext(parsed.data);
+      const { pool, acctStore, now, activeAcc, activePlan, uniquePlans } =
+        await resolveMaintenanceAccountContext(parsed.data);
 
-      let statusMessage: string;
-      if (pool.accounts.length === 0) {
-        statusMessage =
-          "Missing Command Code API key (add keys in plugin settings or run `cmd login`).";
-      } else if (pool.accounts.length === 1) {
-        const s = acctStore.getSummary(pool.accounts[0]!, now);
-        const planSuffix = activePlan?.planLabel ? ` · ${activePlan.planLabel}` : "";
-        statusMessage =
-          s.status === "ready"
-            ? `Ready (${pool.accounts[0]!.label}${planSuffix})`
-            : `Account on cooldown (${s.status}: ${s.cooldownReason ?? "limited"})`;
-      } else {
-        const planNote = uniquePlans.length > 0 ? ` [${uniquePlans.join("/")}]` : "";
-        statusMessage = `Ready (${readyAccounts.length}/${pool.accounts.length} accounts ready${planNote}${activeAcc ? `, active: ${activeAcc.label}` : ""})`;
-      }
+      // The status line is worded in src/account-presentation.ts, so the
+      // settings list and this line cannot describe the same pool differently.
+      const statusMessage = describePoolStatus({
+        accounts: pool.accounts.map((account) => {
+          const summary = acctStore.getSummary(account, now);
+          return {
+            label: account.label,
+            source: account.source,
+            status: summary.status,
+            cooldownUntil: summary.cooldownUntil,
+            cooldownReason: summary.cooldownReason,
+          };
+        }),
+        activeLabel: activeAcc?.label ?? null,
+        activePlanLabel: activePlan?.planLabel ?? null,
+        activeSource: activeAcc?.source ?? null,
+        nowMs: now,
+        planLabels: uniquePlans,
+      });
 
       io.sendResult(request.id, {
         supported: true,
