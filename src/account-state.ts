@@ -86,10 +86,14 @@ export function maskApiKey(apiKey: string): string {
  * same host daemon. Storing runtime state in the shared plugin root lets both
  * see live cooldowns and active-account switches cleanly.
  */
-export function resolveSharedStateFile(dataDir: string): string {
+export function resolveSharedFile(dataDir: string, fileName: string): string {
   const leaf = basename(dataDir);
   const rootDir = leaf === "bridge-data" || leaf === "host-data" ? dirname(dataDir) : dataDir;
-  return join(rootDir, "account-state.json");
+  return join(rootDir, fileName);
+}
+
+export function resolveSharedStateFile(dataDir: string): string {
+  return resolveSharedFile(dataDir, "account-state.json");
 }
 
 export function computeCooldownMs(

@@ -17,7 +17,7 @@ import {
   type AccountStrategy,
 } from "./account-state.js";
 import { resolveCommandCodeAccountPool } from "./auth.js";
-import { getSyncedAccounts } from "./pool-cache.js";
+import { getSyncedAccounts, describePushedAccountsFile } from "./pool-cache.js";
 import {
   resolveEscalationPolicy,
   type ApprovalAnswer,
@@ -546,6 +546,12 @@ export async function runAgentTurn(args: {
   };
 
   if (pool.accounts.length === 0) {
+    // Says which of the two sources was empty: the env BB handed this process at
+    // start, or the list the server pushed. Without it a report of "no accounts"
+    // is impossible to place.
+    logWarn(
+      `no accounts: env named none, and ${describePushedAccountsFile()} holds none`,
+    );
     const msg =
       "No Command Code accounts. Add a key in Settings -> Plugins -> Command Code API, or import this machine's `cmd login`.";
     emit(session.threadId, [

@@ -33,7 +33,12 @@ import {
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import { describePoolStatus } from "./src/account-presentation.js";
-import { getSyncedAccounts, setSyncedAccounts } from "./src/pool-cache.js";
+import {
+  getSyncedAccounts,
+  pushedAccountsFile,
+  setPushedAccountsDir,
+  writePushedAccounts,
+} from "./src/pool-cache.js";
 import {
   AccountStateStore,
   ensureAccountPlans,
@@ -872,6 +877,7 @@ function shutdownAll() {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   start: (ctx) => {
     bridgeDataDir = ctx.dataDir;
+    setPushedAccountsDir(ctx.dataDir);
     sessionStore = new ThreadSessionStore(ctx.dataDir);
     if (!prunedSessionFiles) {
       prunedSessionFiles = true;
@@ -928,8 +934,11 @@ export default experimental_defineHostEntry({
      * its contributed env once, at start: a machine that was already running
      * when a key was added would otherwise keep resolving an empty pool.
      */
-    sync_pool: async (input) => {
-      setSyncedAccounts(input.accounts);
+    sync_pool: async (input, context) => {
+      writePushedAccounts(context.experimental_paths.dataDir, input.accounts);
+      logWarn(
+        `pushed ${input.accounts.length} account(s) to ${pushedAccountsFile(context.experimental_paths.dataDir)}`,
+      );
       return { ok: true };
     },
     /**
