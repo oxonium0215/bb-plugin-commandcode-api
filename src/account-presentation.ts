@@ -23,22 +23,6 @@ export function formatRemaining(targetMs: number | null, nowMs: number): string 
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
-/**
- * Badge wording for where a key was found. `gui` and `settings` are the same
- * place — the account list in this plugin's settings — and the second spelling
- * is kept for older stored state.
- */
-export function describeAccountSource(source: AccountSource): string {
-  switch (source) {
-    case "env":
-      return "This environment";
-    case "auth-file":
-      return "cmd login";
-    default:
-      return "Settings";
-  }
-}
-
 /** Lowercase form used inside the provider status line's parentheses. */
 function sourcePhrase(source: AccountSource): string {
   switch (source) {
@@ -193,9 +177,6 @@ export interface MachineSegment {
   primary: boolean;
 }
 
-/** The one follow-up a machine with no key at all needs. */
-export const NO_KEY_HINT = "run cmd login there, or add it to the shared list";
-
 /**
  * One segment per machine, saying what it can serve with: `shared` when the
  * shared account list holds a key that is not cooling down there, `cmd login`
@@ -219,27 +200,6 @@ export function describeMachineSegments(hosts: ReadonlyArray<HostViewLike>): Mac
       primary: host.isPrimary,
     };
   });
-}
-
-/**
- * The whole Machines line, e.g.
- * `DESKTOP ✓ shared + cmd login · LAPTOP ✓ cmd login · WSL ✕ no key`.
- * Null when there is nothing to compare: one machine is not a list.
- */
-export function describeMachinesRow(hosts: ReadonlyArray<HostViewLike>): string | null {
-  if (hosts.length <= 1) return null;
-  const segments = describeMachineSegments(hosts);
-  const line = segments.map((segment) => `${segment.name} ${segment.detail}`).join(" · ");
-  return segments.some((segment) => segment.status === "no-key") ? `${line} — ${NO_KEY_HINT}` : line;
-}
-
-/**
- * The `Active` badge names the machine only when there is more than one: with
- * a single machine, "active" already says where.
- */
-export function describeActiveBadge(hostName: string | null, hostCount: number): string {
-  if (hostName === null || hostCount <= 1) return "Active";
-  return `Active on ${hostName}`;
 }
 
 function soonestCooldown(

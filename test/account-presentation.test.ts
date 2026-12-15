@@ -6,7 +6,6 @@ import { experimental_createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/
 import { afterEach, describe, expect, it } from "vitest";
 import {
   describeAccountIssue,
-  describeAccountSource,
   describeFailureCategory,
   describePoolStatus,
 } from "../src/account-presentation.js";
@@ -29,15 +28,6 @@ function poolAccount(overrides: {
     cooldownReason: overrides.cooldownReason ?? null,
   };
 }
-
-describe("describeAccountSource", () => {
-  it("names the three places a key can come from", () => {
-    expect(describeAccountSource("gui")).toBe("Settings");
-    expect(describeAccountSource("settings")).toBe("Settings");
-    expect(describeAccountSource("env")).toBe("This environment");
-    expect(describeAccountSource("auth-file")).toBe("cmd login");
-  });
-});
 
 describe("describeFailureCategory", () => {
   it("turns every gateway failure category into a readable phrase", () => {

@@ -6,13 +6,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import {
-  describeAccountIssue,
-  describeActiveBadge,
-  describeMachineSegments,
-  describeMachinesRow,
-  NO_KEY_HINT,
-} from "./src/account-presentation";
+import { describeAccountIssue, describeMachineSegments } from "./src/account-presentation";
 import type {
   AccountsStatePayload,
   AccountView,
@@ -205,15 +199,6 @@ function AccountsSettingsSection() {
     });
   };
 
-  /** `change` walks the roster; the heading always names the machine shown. */
-  const showNextHost = () => {
-    if (hostRoster.length === 0) return;
-    const current = state?.stateHost?.id ?? null;
-    const index = hostRoster.findIndex((host) => host.id === current);
-    const nextHost = hostRoster[(index + 1) % hostRoster.length]!;
-    setSelectedHostId(nextHost.id);
-  };
-
   const accounts = state?.accounts ?? [];
   const anyIssue = accounts.some(
     (a) => a.status === "cooldown" || a.status === "exhausted" || a.status === "unauthorized",
@@ -221,7 +206,6 @@ function AccountsSettingsSection() {
 
   const stateHost = state?.stateHost ?? null;
   const machineRoster = hostRoster.length > 0 ? hostRoster : (state?.hosts ?? []);
-  const multiHost = machineRoster.length > 1;
   const machine = stateHost === null ? null : (state?.hosts.find((h) => h.id === stateHost.id) ?? null);
   const machineLoginLabel = machine?.localAuthLabel ?? "cmd login";
   // The active account is resolved to a label on the server, so a match here
@@ -235,18 +219,26 @@ function AccountsSettingsSection() {
     accounts.find((a) => a.source === "auth-file" && a.label === machineLoginLabel)?.planLabel ??
     null;
   const machineSegments = describeMachineSegments(machineRoster);
-  const machinesRow = describeMachinesRow(machineRoster);
-  const machinesNeedKey = machineSegments.some((segment) => segment.status === "no-key");
-  const activeBadge = describeActiveBadge(stateHost?.name ?? null, machineRoster.length);
 
   return (
     <div className="space-y-4">
-      {/* BB already titles this section "Accounts"; this line only carries the
-          scope, and which machine the per-account state below belongs to. */}
-      <p className="flex flex-wrap items-baseline gap-2 text-[11px] text-muted-foreground">
-        <span>shared by every host</span>
-        {stateHost !== null && multiHost && <span>status: {stateHost.name}</span>}
-      </p>
+      {hostRoster.length > 1 && (
+        <div className="flex items-center gap-2">
+          <select
+            className="h-7 max-w-[240px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
+            value={selectedHostId ?? stateHost?.id ?? hostRoster[0]?.id ?? ""}
+            aria-label="Machine"
+            disabled={busyId !== null}
+            onChange={(e) => setSelectedHostId(e.target.value)}
+          >
+            {hostRoster.map((host) => (
+              <option key={host.id} value={host.id}>
+                {host.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       <form
         onSubmit={handleAdd}
@@ -287,21 +279,13 @@ function AccountsSettingsSection() {
         </button>
       </form>
 
-      {!loading && accounts.length > 0 && (
-        <p className="text-[11px] text-muted-foreground">
-          Tried from the top. This list is shared by every environment on this host; a key set in
-          one environment's env is added after it, and <code>cmd login</code> last.
-        </p>
-      )}
-
       {loading ? (
         <div className="rounded-lg border border-border bg-card px-4 py-5 text-center text-xs text-muted-foreground">
           Loading...
         </div>
       ) : accounts.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border px-4 py-5 text-center text-xs text-muted-foreground">
-          No API keys yet. Add one above, set <code>COMMANDCODE_API_KEY</code> in an environment,
-          or run <code>cmd login</code>.
+          No accounts
         </div>
       ) : (
         <ul className="divide-y divide-border rounded-lg border border-border bg-card">
@@ -336,7 +320,7 @@ function AccountsSettingsSection() {
                     )}
                     {account.isCurrentActive && stateHost !== null && (
                       <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                        {activeBadge}
+                        Active
                       </span>
                     )}
                     {issue && (
@@ -505,22 +489,7 @@ function AccountsSettingsSection() {
 
       {state && (
         <div className="space-y-2 border-t border-border pt-3 text-xs">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <span className="font-medium text-foreground">
-              {stateHost === null ? "This machine" : `This machine — ${stateHost.name}`}
-            </span>
-            {multiHost && (
-              <button
-                type="button"
-                className={btnGhost}
-                disabled={busyId !== null}
-                onClick={showNextHost}
-                title="Read another machine's state"
-              >
-                change
-              </button>
-            )}
-          </div>
+          <span className="font-medium text-foreground">This machine</span>
 
           {stateHost === null ? (
             <p className="text-[11px] text-muted-foreground">no host reachable</p>
@@ -574,7 +543,7 @@ function AccountsSettingsSection() {
             />
           </label>
 
-          {machinesRow !== null && (
+          {machineSegments.length > 1 && (
             <p className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
               <span className="font-medium text-foreground">Machines</span>
               {machineSegments.map((segment, index) => (
@@ -588,7 +557,6 @@ function AccountsSettingsSection() {
                   </span>
                 </span>
               ))}
-              {machinesNeedKey && <span>— {NO_KEY_HINT}</span>}
             </p>
           )}
         </div>
@@ -631,7 +599,7 @@ function AccountsSettingsSection() {
               }}
             >
               <option value="same">Same as text model</option>
-              <option value="auto">Auto (fallback for text-only)</option>
+              <option value="auto">Auto</option>
               {state.visionModelOptions.map((opt) => (
                 <option key={opt.id} value={opt.id}>
                   {opt.displayName}
@@ -722,8 +690,8 @@ function AccountsSettingsSection() {
                     });
                   }}
                 >
-                  <option value="failover">Failover (top ready account)</option>
-                  <option value="round-robin">Round-robin (rotate)</option>
+                  <option value="failover">Failover</option>
+                  <option value="round-robin">Round-robin</option>
                 </select>
               </div>
 

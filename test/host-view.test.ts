@@ -6,11 +6,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import plugin, { fetchHostSnapshots } from "../server.js";
-import {
-  describeActiveBadge,
-  describeMachineSegments,
-  describeMachinesRow,
-} from "../src/account-presentation.js";
+import { describeMachineSegments } from "../src/account-presentation.js";
 import { fingerprintKey } from "../src/account-state.js";
 import { accountsStatePayloadSchema, type AccountsStatePayload } from "../src/shared-contract.js";
 
@@ -418,40 +414,7 @@ function hostView(overrides: {
   };
 }
 
-describe("describeMachinesRow", () => {
-  it("says nothing when there is one machine or none", () => {
-    expect(describeMachinesRow([])).toBeNull();
-    expect(
-      describeMachinesRow([hostView({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1 })]),
-    ).toBeNull();
-  });
-
-  it("names what each machine can serve with", () => {
-    expect(
-      describeMachinesRow([
-        hostView({
-          name: "DESKTOP-36NR4UT",
-          isPrimary: true,
-          readyCount: 2,
-          localAuthPresent: true,
-        }),
-        hostView({ name: "LAPTOP-CUF47NVS", localAuthPresent: true }),
-        hostView({ name: "WSL-Ubuntu" }),
-      ]),
-    ).toBe(
-      "DESKTOP-36NR4UT ✓ shared + cmd login · LAPTOP-CUF47NVS ✓ cmd login · WSL-Ubuntu ✕ no key — run cmd login there, or add it to the shared list",
-    );
-  });
-
-  it("keeps the hint to one line and calls a silent machine offline", () => {
-    expect(
-      describeMachinesRow([
-        hostView({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1 }),
-        hostView({ name: "WSL-Ubuntu", reachable: false }),
-      ]),
-    ).toBe("DESKTOP-36NR4UT ✓ shared · WSL-Ubuntu offline");
-  });
-
+describe("describeMachineSegments", () => {
   it("marks the primary segment so the screen can point at it", () => {
     const segments = describeMachineSegments([
       hostView({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1 }),
@@ -462,12 +425,10 @@ describe("describeMachinesRow", () => {
       ["WSL-Ubuntu", "✕ no key", "no-key", false],
     ]);
   });
-});
 
-describe("describeActiveBadge", () => {
-  it("names the machine only when there is more than one", () => {
-    expect(describeActiveBadge("DESKTOP-36NR4UT", 3)).toBe("Active on DESKTOP-36NR4UT");
-    expect(describeActiveBadge("DESKTOP-36NR4UT", 1)).toBe("Active");
-    expect(describeActiveBadge(null, 3)).toBe("Active");
+  it("marks a machine with no key at all without adding advice", () => {
+    const [segment] = describeMachineSegments([hostView({ name: "WSL-Ubuntu" })]);
+    expect(segment.detail).toBe("✕ no key");
+    expect(segment.status).toBe("no-key");
   });
 });
