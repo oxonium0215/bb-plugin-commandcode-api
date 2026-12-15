@@ -545,7 +545,7 @@ export async function runAgentTurn(args: {
 
   if (pool.accounts.length === 0) {
     const msg =
-      "No active Command Code API key found. Add keys in Settings -> Plugins -> Command Code API or run `cmd login`.";
+      "No Command Code accounts. Add a key in Settings -> Plugins -> Command Code API, or import this machine's `cmd login`.";
     emit(session.threadId, [
       { kind: "turn.open" },
       {
@@ -681,7 +681,12 @@ export async function runAgentTurn(args: {
             true,
           );
         }
-        throw new GatewayError("No enabled Command Code accounts available.", "unauthorized", 401, false);
+        throw new GatewayError(
+          "No enabled Command Code accounts. Add a key in Settings -> Plugins -> Command Code API, or import this machine's `cmd login`.",
+          "unauthorized",
+          401,
+          false,
+        );
       }
       const candidates = selection.candidates;
 

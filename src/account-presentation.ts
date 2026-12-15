@@ -83,7 +83,7 @@ export function describePoolStatus(args: {
   const { accounts, activeLabel, activePlanLabel, activeSource, nowMs, planLabels } = args;
 
   if (accounts.length === 0) {
-    return "Missing Command Code API key (add keys in plugin settings, set COMMANDCODE_API_KEY in an environment, or run `cmd login`).";
+    return "Missing Command Code API key (add keys in plugin settings, set COMMANDCODE_API_KEY in an environment, or import this machine's `cmd login`).";
   }
 
   // The pool is matched by label because that is what the caller reports; two
@@ -141,7 +141,7 @@ export type MachineStatus = "ready" | "no-key" | "offline";
 
 export interface MachineSegment {
   name: string;
-  /** `✓ shared + cmd login`, `✕ no key` or `offline`. */
+  /** `✓ shared`, `✕ no key · cmd login` or `✕ no key`, or `offline`. */
   detail: string;
   status: MachineStatus;
   /** The machine whose state the account list reports on. */
@@ -150,24 +150,23 @@ export interface MachineSegment {
 
 /**
  * One segment per machine, saying what it can serve with: `shared` when the
- * shared account list holds a key that is not cooling down there, `cmd login`
- * when that machine's own `~/.commandcode/auth.json` exists.
+ * shared account list holds a key that is not cooling down there. The machine's
+ * own `~/.commandcode/auth.json` is not a way to serve a turn — the key has to
+ * be imported into the list first — so it is reported after the verdict rather
+ * than counted as one.
  */
 export function describeMachineSegments(hosts: ReadonlyArray<HostViewLike>): MachineSegment[] {
   return hosts.map((host) => {
     if (!host.reachable) {
       return { name: host.name, detail: "offline", status: "offline", primary: host.isPrimary };
     }
-    const sources: string[] = [];
-    if (host.readyCount > 0) sources.push("shared");
-    if (host.localAuthPresent) sources.push("cmd login");
-    if (sources.length === 0) {
-      return { name: host.name, detail: "✕ no key", status: "no-key", primary: host.isPrimary };
+    if (host.readyCount > 0) {
+      return { name: host.name, detail: "✓ shared", status: "ready", primary: host.isPrimary };
     }
     return {
       name: host.name,
-      detail: `✓ ${sources.join(" + ")}`,
-      status: "ready",
+      detail: host.localAuthPresent ? "✕ no key · cmd login" : "✕ no key",
+      status: "no-key",
       primary: host.isPrimary,
     };
   });

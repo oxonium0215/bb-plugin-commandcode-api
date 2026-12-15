@@ -523,6 +523,14 @@ describe("describeMachineSegments", () => {
     ]);
   });
 
+  it("does not call a machine ready for its own login alone", () => {
+    const [segment] = describeMachineSegments([
+      hostView({ name: "LAPTOP-CUF47NVS", localAuthPresent: true, readyCount: 0 }),
+    ]);
+    expect(segment.detail).toBe("✕ no key · cmd login");
+    expect(segment.status).toBe("no-key");
+  });
+
   it("marks a machine with no key at all without adding advice", () => {
     const [segment] = describeMachineSegments([hostView({ name: "WSL-Ubuntu" })]);
     expect(segment.detail).toBe("✕ no key");
@@ -549,17 +557,17 @@ function hostRow(overrides: Partial<HostView> = {}): HostView {
 }
 
 describe("describeMachineOption", () => {
-  it("names both key sources of a machine that has them", () => {
+  it("names the shared list, not a login that still has to be imported", () => {
     expect(
       describeMachineOption(
         hostRow({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1, localAuthPresent: true }),
       ),
-    ).toBe("DESKTOP-36NR4UT · shared + cmd login");
+    ).toBe("DESKTOP-36NR4UT · shared");
   });
 
-  it("names the login a machine has and nothing else", () => {
+  it("says a machine with only its own login has no key, and names the login", () => {
     expect(describeMachineOption(hostRow({ name: "LAPTOP-CUF47NVS", localAuthPresent: true }))).toBe(
-      "LAPTOP-CUF47NVS · cmd login",
+      "LAPTOP-CUF47NVS · no key · cmd login",
     );
   });
 

@@ -751,8 +751,9 @@ export default async function plugin(bb: BbPluginApi) {
     displayName: PROVIDER_DISPLAY_NAME,
     icon: "./assets/icon.svg",
     strings: {
-      signInHint: "Add an API key in Command Code API settings or run `cmd login`.",
-      expiredHint: "Command Code token expired. Update API keys in plugin settings or run `cmd login`.",
+      signInHint: "Add an API key in Command Code API settings, or import this machine's `cmd login`.",
+      expiredHint:
+        "Command Code token expired. Update API keys in plugin settings, or import this machine's `cmd login`.",
       installUrl: "https://github.com/oxonium0215/bb-plugin-commandcode-api",
       iconTint: { light: "#1F2937", dark: "#E5E7EB" },
     },

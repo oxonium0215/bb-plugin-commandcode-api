@@ -14,7 +14,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { PluginCliError, cliCommand, defineCli } from "@get-bb/plugin-sdk";
-import { describeFailureCategory, formatRemaining } from "./account-presentation.js";
+import {
+  describeFailureCategory,
+  describeMachineSegments,
+  formatRemaining,
+} from "./account-presentation.js";
 import { PROVIDER_ID } from "./constants.js";
 import type { AccountView, AccountsStatePayload, HostView } from "./shared-contract.js";
 
@@ -142,7 +146,7 @@ export function selectAccounts(
     code: "unknown_account",
     hint:
       known.length === 0
-        ? "The pool is empty: add a key in the plugin settings or run `cmd login`."
+        ? "The pool is empty: add a key in the plugin settings, or import this machine's `cmd login`."
         : `Known accounts: ${known.join(", ")}.`,
     exitCode: 1,
   });
@@ -171,7 +175,7 @@ function describeAccountState(account: AccountView, now: number): string {
 
 function renderAccountRows(accounts: ReadonlyArray<AccountView>, now: number): string[] {
   if (accounts.length === 0) {
-    return ["  (no accounts: add a key in the plugin settings or run `cmd login`)"];
+    return ["  (no accounts: add a key in the plugin settings, or import this machine's `cmd login`)"];
   }
   const numberWidth = String(accounts.length).length;
   const labelWidth = widest(accounts.map((account) => account.label));
@@ -189,13 +193,15 @@ function renderAccountRows(accounts: ReadonlyArray<AccountView>, now: number): s
   });
 }
 
-/** What one machine can serve a turn with, or just `offline`. */
+/**
+ * What one machine can serve a turn with, or just `offline`. This is the same
+ * verdict the Settings picker shows, so both run through one function: a
+ * machine with only its own `cmd login` cannot serve until that key is
+ * imported, and the row says so instead of calling it ready.
+ */
 function describeHostState(host: HostView): string {
-  if (!host.reachable) return "offline";
-  const sources: string[] = [];
-  if (host.readyCount > 0) sources.push("shared");
-  if (host.localAuthPresent) sources.push("cmd login");
-  return sources.length === 0 ? "no key" : `ready (${sources.join(" + ")})`;
+  const [segment] = describeMachineSegments([host]);
+  return segment === undefined ? "offline" : segment.detail;
 }
 
 function renderHostRows(hosts: ReadonlyArray<HostView>): string[] {
@@ -236,7 +242,7 @@ function renderStatus(
   const lines = [
     `${PROVIDER_ID}  ${version}   strategy=${payload.strategy}   hosts=${payload.hosts.length}`,
     "",
-    "Accounts (shared by every host)",
+    "Accounts (shared by every machine)",
     ...renderAccountRows(payload.accounts, Date.now()),
   ];
   // One machine has nothing to compare against; the block below already says

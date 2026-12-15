@@ -233,7 +233,7 @@ describe("bb commandcode-api status", () => {
     expect(result.stdout.split("\n")[0]).toMatch(
       /^commandcode-api {2}\S+ {3}strategy=failover {3}hosts=2$/,
     );
-    expect(result.stdout).toContain("Accounts (shared by every host)");
+    expect(result.stdout).toContain("Accounts (shared by every machine)");
     expect(result.stdout).toMatch(/ cooling down \d+m \d+s \(rate limit\)/);
     expect(result.stdout).toContain("offline");
     expect(result.stdout).toContain("This machine (DESKTOP-36NR4UT)");

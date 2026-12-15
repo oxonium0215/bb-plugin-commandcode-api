@@ -303,7 +303,7 @@ describe("describePoolStatus", () => {
         nowMs: NOW,
       }),
     ).toBe(
-      "Missing Command Code API key (add keys in plugin settings, set COMMANDCODE_API_KEY in an environment, or run `cmd login`).",
+      "Missing Command Code API key (add keys in plugin settings, set COMMANDCODE_API_KEY in an environment, or import this machine's `cmd login`).",
     );
   });
 
@@ -424,7 +424,7 @@ describe("provider/health status line", () => {
     const result = providerHealthResultSchema.parse(response.result);
     if (!result.supported) throw new Error("provider/health reported the provider as unsupported");
     expect(result.health.statusMessage).toBe(
-      "Missing Command Code API key (add keys in plugin settings, set COMMANDCODE_API_KEY in an environment, or run `cmd login`).",
+      "Missing Command Code API key (add keys in plugin settings, set COMMANDCODE_API_KEY in an environment, or import this machine's `cmd login`).",
     );
     expect(result.health.status).toBe("unauthenticated");
   });
