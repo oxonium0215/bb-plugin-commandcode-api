@@ -5,10 +5,14 @@ import {
 import { experimental_createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  describeAccountIssue,
+  describeAccountRow,
   describeFailureCategory,
+  describeLocalLoginRow,
+  describeMachineState,
   describePoolStatus,
+  poolAccountRows,
 } from "../src/account-presentation.js";
+import type { AccountView, HostView } from "../src/shared-contract.js";
 import { experimental_providerBridge } from "../host.js";
 
 const NOW = 1_800_000_000_000;
@@ -26,6 +30,58 @@ function poolAccount(overrides: {
     status: overrides.status ?? "ready",
     cooldownUntil: overrides.cooldownUntil ?? null,
     cooldownReason: overrides.cooldownReason ?? null,
+  };
+}
+
+/** One row of the settings list, with every field the payload carries. */
+function account(overrides: Partial<AccountView> & Pick<AccountView, "id">): AccountView {
+  return {
+    id: overrides.id,
+    label: overrides.label ?? overrides.id,
+    keyPreview: overrides.keyPreview ?? "user_a...AAAA",
+    fingerprint: overrides.fingerprint ?? `fp-${overrides.id}`,
+    source: overrides.source ?? "gui",
+    enabled: overrides.enabled ?? true,
+    editable: overrides.editable ?? true,
+    order: overrides.order ?? 0,
+    status: overrides.status ?? "ready",
+    cooldownUntil: overrides.cooldownUntil ?? null,
+    cooldownReason: overrides.cooldownReason ?? null,
+    lastError: overrides.lastError ?? null,
+    lastUsedAt: overrides.lastUsedAt ?? null,
+    lastSuccessAt: overrides.lastSuccessAt ?? null,
+    successCount: overrides.successCount ?? 0,
+    switchAwayCount: overrides.switchAwayCount ?? 0,
+    isCurrentActive: overrides.isCurrentActive ?? false,
+    planId: overrides.planId ?? null,
+    planLabel: overrides.planLabel ?? null,
+    accountEmail: overrides.accountEmail ?? null,
+    accountHandle: overrides.accountHandle ?? null,
+    hasExtraCredits: overrides.hasExtraCredits ?? false,
+    fiveHourUsedUsd: overrides.fiveHourUsedUsd ?? null,
+    fiveHourCapUsd: overrides.fiveHourCapUsd ?? null,
+    weeklyUsedUsd: overrides.weeklyUsedUsd ?? null,
+    weeklyCapUsd: overrides.weeklyCapUsd ?? null,
+    monthlyUsedUsd: overrides.monthlyUsedUsd ?? null,
+    monthlyCapUsd: overrides.monthlyCapUsd ?? null,
+  };
+}
+
+/** One machine as the `Machine` picker receives it. */
+function hostView(overrides: Partial<HostView> = {}): HostView {
+  return {
+    id: overrides.id ?? "h-desktop",
+    name: overrides.name ?? "DESKTOP-36NR4UT",
+    reachable: overrides.reachable ?? true,
+    isPrimary: overrides.isPrimary ?? true,
+    activeFingerprint: overrides.activeFingerprint ?? null,
+    activeLabel: overrides.activeLabel ?? null,
+    localAuthPresent: overrides.localAuthPresent ?? false,
+    localAuthLabel: overrides.localAuthLabel ?? "yugo",
+    localAuthKeyPreview: overrides.localAuthKeyPreview ?? "user_l...9999",
+    readyCount: overrides.readyCount ?? 0,
+    cooldownCount: overrides.cooldownCount ?? 0,
+    updatedAt: overrides.updatedAt ?? NOW,
   };
 }
 
@@ -48,76 +104,191 @@ describe("describeFailureCategory", () => {
   });
 });
 
-describe("describeAccountIssue", () => {
-  it("hides a ready account's badge", () => {
-    expect(
-      describeAccountIssue(
-        { enabled: true, status: "ready", cooldownReason: null, cooldownUntil: null },
-        NOW,
-      ),
-    ).toBeNull();
+describe("describeAccountRow", () => {
+  it("leaves a ready key unmarked", () => {
+    expect(describeAccountRow({ enabled: true, status: "ready" })).toEqual({
+      badge: null,
+      muted: false,
+    });
   });
 
-  it("names a disabled account and a rejected key", () => {
-    expect(
-      describeAccountIssue(
-        { enabled: false, status: "disabled", cooldownReason: null, cooldownUntil: null },
-        NOW,
-      ),
-    ).toBe("Disabled");
-    expect(
-      describeAccountIssue(
-        {
-          enabled: true,
-          status: "unauthorized",
-          cooldownReason: "invalid key",
-          cooldownUntil: NOW + 60_000,
-        },
-        NOW,
-      ),
-    ).toBe("Invalid key");
+  it("marks a rejected key and grays out a disabled one", () => {
+    expect(describeAccountRow({ enabled: true, status: "unauthorized" })).toEqual({
+      badge: "invalid key",
+      muted: false,
+    });
+    // Nothing about a disabled key is being rejected; it is simply off, and the
+    // row says so by fading and offering `Enable`.
+    expect(describeAccountRow({ enabled: false, status: "disabled" })).toEqual({
+      badge: null,
+      muted: true,
+    });
   });
 
-  it("shows a cooldown with its reason and the seconds left", () => {
-    expect(
-      describeAccountIssue(
-        {
-          enabled: true,
+  it("leaves a cooldown to the machine that recorded it", () => {
+    // How long a cooldown still runs is that machine's own state, so the list
+    // row carries none of it.
+    expect(describeAccountRow({ enabled: true, status: "cooldown" })).toEqual({
+      badge: null,
+      muted: false,
+    });
+    expect(describeAccountRow({ enabled: true, status: "exhausted" })).toEqual({
+      badge: null,
+      muted: false,
+    });
+  });
+});
+
+describe("poolAccountRows", () => {
+  it("drops the cmd login row, which the machine draws itself", () => {
+    const rows = poolAccountRows([
+      account({ id: "a", label: "Main" }),
+      account({ id: "local:fp", label: "yugo", source: "auth-file", editable: false }),
+      account({ id: "env-1", label: "COMMANDCODE_API_KEY", source: "env", editable: false }),
+    ]);
+    expect(rows.map((row) => [row.label, row.source])).toEqual([
+      ["Main", "gui"],
+      ["COMMANDCODE_API_KEY", "env"],
+    ]);
+  });
+
+  it("keeps the pool order", () => {
+    const rows = poolAccountRows([
+      account({ id: "a", label: "First", order: 0 }),
+      account({ id: "b", label: "Second", order: 1 }),
+      account({ id: "c", label: "Third", order: 2 }),
+    ]);
+    expect(rows.map((row) => row.label)).toEqual(["First", "Second", "Third"]);
+  });
+
+  it("returns no rows for an empty pool", () => {
+    expect(poolAccountRows([])).toEqual([]);
+  });
+});
+
+describe("describeLocalLoginRow", () => {
+  it("names the key the machine has to import", () => {
+    expect(describeLocalLoginRow(hostView({ localAuthPresent: true }))).toEqual({
+      state: "present",
+      label: "yugo",
+      keyPreview: "user_l...9999",
+    });
+  });
+
+  it("reports a machine with no login file as missing", () => {
+    expect(describeLocalLoginRow(hostView({ localAuthPresent: false }))).toEqual({
+      state: "missing",
+      label: null,
+      keyPreview: null,
+    });
+  });
+
+  it("has nothing to describe when no machine answered", () => {
+    expect(describeLocalLoginRow(null)).toEqual({
+      state: "missing",
+      label: null,
+      keyPreview: null,
+    });
+  });
+});
+
+describe("describeMachineState", () => {
+  it("names the account that would serve a turn on that machine", () => {
+    const state = describeMachineState(
+      [account({ id: "a", label: "Main" })],
+      hostView({ activeLabel: "Main" }),
+      NOW,
+    );
+    expect(state.serving).toBe("Main");
+    expect(state.cooling).toEqual([]);
+    expect(state.invalid).toEqual([]);
+  });
+
+  it("says nothing was picked yet when the machine has no active account", () => {
+    expect(describeMachineState([], hostView(), NOW).serving).toBeNull();
+  });
+
+  it("counts down each key cooling down there, with the reason", () => {
+    const state = describeMachineState(
+      [
+        account({ id: "a", label: "Main" }),
+        account({
+          id: "b",
+          label: "Backup",
           status: "cooldown",
-          cooldownReason: "rate-limit",
           cooldownUntil: NOW + 200_000,
-        },
-        NOW,
-      ),
-    ).toBe("Cooling down · rate limit · 3m 20s");
-  });
-
-  it("shows an exhausted budget with the minutes left", () => {
-    expect(
-      describeAccountIssue(
-        {
-          enabled: true,
+          cooldownReason: "rate-limit",
+        }),
+        // An exhausted budget is a cooldown too: the key is out until the cap
+        // resets, and the reason says why.
+        account({
+          id: "c",
+          label: "Spare",
           status: "exhausted",
-          cooldownReason: "budget-exceeded",
           cooldownUntil: NOW + 720_000,
-        },
-        NOW,
-      ),
-    ).toBe("Exhausted · budget · 12m");
+          cooldownReason: "budget-exceeded",
+        }),
+        // A stored reason with no label of its own keeps its own words.
+        account({
+          id: "d",
+          label: "Text",
+          status: "cooldown",
+          cooldownUntil: NOW + 30_000,
+          cooldownReason: "429 Too Many Requests",
+        }),
+      ],
+      hostView({ activeLabel: "Main" }),
+      NOW,
+    );
+    expect(state.cooling).toEqual([
+      { label: "Backup", detail: "3m 20s (rate limit)", fingerprint: "fp-b" },
+      { label: "Spare", detail: "12m (budget)", fingerprint: "fp-c" },
+      { label: "Text", detail: "30s (429 Too Many Requests)", fingerprint: "fp-d" },
+    ]);
   });
 
-  it("keeps an unrecognised stored reason instead of dropping it", () => {
-    expect(
-      describeAccountIssue(
-        {
-          enabled: true,
+  it("leaves out a cooldown that already ran out", () => {
+    const state = describeMachineState(
+      [
+        account({
+          id: "b",
+          label: "Backup",
           status: "cooldown",
-          cooldownReason: "429 Too Many Requests",
-          cooldownUntil: NOW + 30_000,
-        },
+          cooldownUntil: NOW - 1,
+          cooldownReason: "rate-limit",
+        }),
+      ],
+      hostView(),
+      NOW,
+    );
+    expect(state.cooling).toEqual([]);
+  });
+
+  it("lists the keys the gateway rejected there", () => {
+    const state = describeMachineState(
+      [account({ id: "a", label: "Main", status: "unauthorized" })],
+      hostView(),
+      NOW,
+    );
+    expect(state.invalid).toEqual(["Main"]);
+  });
+
+  it("has no state to report for a machine that never answered", () => {
+    expect(
+      describeMachineState(
+        [
+          account({
+            id: "b",
+            label: "Backup",
+            status: "cooldown",
+            cooldownUntil: NOW + 60_000,
+            cooldownReason: "rate-limit",
+          }),
+        ],
+        null,
         NOW,
       ),
-    ).toBe("Cooling down · 429 Too Many Requests · 30s");
+    ).toEqual({ serving: null, cooling: [], invalid: [] });
   });
 });
 
@@ -245,7 +416,7 @@ describe("provider/health status line", () => {
     harness.sendRequest(1, BRIDGE_REQUEST_METHODS.providerHealth, {
       providerId: "commandcode-api",
       envVars: {},
-      providerOptions: { includeLocalAuth: false },
+      providerOptions: {},
     });
     const response = await harness.waitForResponse(1);
     expect(response.error).toBeUndefined();

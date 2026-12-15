@@ -169,16 +169,6 @@ function describeAccountState(account: AccountView, now: number): string {
   return "ready";
 }
 
-/**
- * A `cmd login` key lives in one machine's home directory, so it can only serve
- * turns there: the shared list says so instead of claiming it is shared.
- */
-function describeAccountRowState(account: AccountView, now: number): string {
-  const state = describeAccountState(account, now);
-  if (account.source !== "auth-file") return state;
-  return state === "ready" ? "this machine only" : `${state} · this machine only`;
-}
-
 function renderAccountRows(accounts: ReadonlyArray<AccountView>, now: number): string[] {
   if (accounts.length === 0) {
     return ["  (no accounts: add a key in the plugin settings or run `cmd login`)"];
@@ -193,7 +183,7 @@ function renderAccountRows(accounts: ReadonlyArray<AccountView>, now: number): s
       account.label.padEnd(labelWidth),
       account.keyPreview.padEnd(keyWidth),
       (account.planLabel ?? NO_PLAN).padEnd(planWidth),
-      describeAccountRowState(account, now),
+      describeAccountState(account, now),
     ];
     return ` ${cells.join("  ")}`.trimEnd();
   });

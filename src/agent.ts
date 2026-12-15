@@ -324,18 +324,6 @@ function readAccountStrategy(
   return fromEnv === "round-robin" ? "round-robin" : "failover";
 }
 
-function readIncludeLocalAuth(
-  opts: Record<string, unknown> | undefined,
-  envVars: Record<string, string | undefined> | undefined,
-): boolean {
-  const fromOpt = opts?.includeLocalAuth;
-  if (typeof fromOpt === "boolean") return fromOpt;
-  const fromEnv =
-    envVars?.COMMANDCODE_INCLUDE_LOCAL_AUTH ?? process.env.COMMANDCODE_INCLUDE_LOCAL_AUTH;
-  if (fromEnv === "false" || fromEnv === "0") return false;
-  return true;
-}
-
 function readVisionModelSetting(
   opts: Record<string, unknown> | undefined,
   envVars: Record<string, string | undefined> | undefined,
@@ -516,7 +504,6 @@ export async function runAgentTurn(args: {
   const http1 = readProviderOptBool(pOpts, "http1", true);
   const maxTurns = readProviderOptNumber(pOpts, "maxTurns", DEFAULT_MAX_TURNS);
   const strategy = readAccountStrategy(pOpts, options.envVars);
-  const includeLocalAuth = readIncludeLocalAuth(pOpts, options.envVars);
   const visionModelSetting = readVisionModelSetting(pOpts, options.envVars);
   const extraWriteRoots = readProviderOptStrings(pOpts, "additionalWorkspaceWriteRoots");
   // Resolved once per turn: env and default only apply when the thread sets nothing.
@@ -524,7 +511,6 @@ export async function runAgentTurn(args: {
   const accountStore = args.accountStore ?? new AccountStateStore();
   const pool = resolveCommandCodeAccountPool({
     envVars: options.envVars,
-    includeLocalAuth,
   });
 
   const turnStats = { steps: 0, start: { ...session.totalUsage } };

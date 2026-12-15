@@ -240,8 +240,10 @@ describe("bb commandcode-api status", () => {
     expect(result.stdout).toContain("active: Main");
     expect(result.stdout).toContain("cmd login: present (yugo)");
     expect(result.stdout).toContain("ready 1 / cooling 1");
-    // A `cmd login` key can only serve turns on the machine that holds it.
-    expect(result.stdout).toContain("this machine only");
+    // A `cmd login` key is not a list member any more: the machine line reports
+    // the file, and the key joins the shared list only when it is imported.
+    expect(result.stdout).not.toContain("this machine only");
+    expect(result.stdout).not.toContain("user_l...9999");
     // Masked previews are fine; the keys themselves are not.
     expect(result.stdout).toContain("user_m...1111");
     for (const secret of [MAIN_KEY, BACKUP_KEY, LOCAL_KEY]) {

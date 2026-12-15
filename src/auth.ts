@@ -7,12 +7,6 @@ import {
   type AccountCandidate,
 } from "./account-state.js";
 
-export interface CommandCodeAuthInfo {
-  apiKey: string | null;
-  accountLabel: string | null;
-  source: "env" | "auth-file" | "none";
-}
-
 export interface LocalAuthMetadata {
   present: boolean;
   label: string | null;
@@ -49,7 +43,12 @@ function readEnv(
   return nonEmpty(envVars?.[name]) ?? nonEmpty(process.env[name]);
 }
 
-function readLocalAuthFile(homeDir = homedir()): {
+/**
+ * The key and label `cmd login` wrote to this machine's
+ * `~/.commandcode/auth.json`. `label` follows `userName` and falls back to
+ * `userId`; both are null when the file is missing or carries no key.
+ */
+export function readLocalAuthKey(homeDir = homedir()): {
   apiKey: string | null;
   label: string | null;
 } {
@@ -68,7 +67,7 @@ function readLocalAuthFile(homeDir = homedir()): {
 }
 
 export function readLocalAuthMetadata(homeDir = homedir()): LocalAuthMetadata {
-  const local = readLocalAuthFile(homeDir);
+  const local = readLocalAuthKey(homeDir);
   if (!local.apiKey) {
     return { present: false, label: null, keyPreview: null, fingerprint: null };
   }
@@ -120,42 +119,24 @@ function parseApiKeyList(raw: string | null): string[] {
 }
 
 /**
- * Resolve Command Code credentials from env vars (including BB secret env
- * contributions) or the local `~/.commandcode/auth.json` file created by `cmd login`.
- */
-export function resolveCommandCodeAuth(
-  envVars?: Record<string, string | undefined>,
-  homeDir = homedir(),
-): CommandCodeAuthInfo {
-  const pool = resolveCommandCodeAccountPool({ envVars, homeDir, includeLocalAuth: true });
-  const first = pool.accounts.find((a) => a.enabled);
-  if (first) {
-    return {
-      apiKey: first.apiKey,
-      accountLabel: first.source === "auth-file" ? (pool.localAuth.label === "cmd login (~/.commandcode/auth.json)" ? null : first.label) : first.label === "Env Key" ? null : first.label,
-      source: first.source === "auth-file" ? "auth-file" : "env",
-    };
-  }
-  return { apiKey: null, accountLabel: null, source: "none" };
-}
-
-/**
  * Resolve the ordered, deduplicated pool of Command Code accounts from:
- * 1. `COMMANDCODE_ACCOUNTS` (GUI accounts JSON contributed by server.ts)
+ * 1. `COMMANDCODE_ACCOUNTS` (the shared account list contributed by server.ts)
  * 2. `COMMANDCODE_API_KEYS` / `COMMAND_CODE_API_KEYS`
  * 3. `COMMANDCODE_API_KEY` / `COMMAND_CODE_API_KEY`
- * 4. Local `~/.commandcode/auth.json` (when `includeLocalAuth` is true)
+ *
+ * `~/.commandcode/auth.json` is deliberately not a source: it belongs to one
+ * machine, and the key reaches the pool only when that machine imports it.
+ * `localAuth` is still reported, because the screen has to say whether the
+ * machine has a login to import.
  */
 export function resolveCommandCodeAccountPool(options?: {
   envVars?: Record<string, string | undefined>;
   homeDir?: string;
-  includeLocalAuth?: boolean;
 }): AccountPoolResolution {
   const envVars = options?.envVars;
   const homeDir = options?.homeDir ?? homedir();
-  const includeLocalAuth = options?.includeLocalAuth ?? true;
 
-  const localRaw = readLocalAuthFile(homeDir);
+  const localRaw = readLocalAuthKey(homeDir);
   const localAuth: LocalAuthMetadata = localRaw.apiKey
     ? {
         present: true,
@@ -245,17 +226,6 @@ export function resolveCommandCodeAccountPool(options?: {
         enabled: true,
       });
     }
-  }
-
-  // 4. Local CLI login file (`~/.commandcode/auth.json`)
-  if (includeLocalAuth && localRaw.apiKey) {
-    pushAccount({
-      id: `local_${fingerprintKey(localRaw.apiKey)}`,
-      label: localRaw.label ?? "cmd login (~/.commandcode/auth.json)",
-      apiKey: localRaw.apiKey,
-      source: "auth-file",
-      enabled: true,
-    });
   }
 
   return { accounts, localAuth };

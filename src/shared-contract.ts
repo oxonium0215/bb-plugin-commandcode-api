@@ -2,6 +2,11 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const accountStrategySchema = z.enum(["failover", "round-robin"]);
+/**
+ * Where a pool member came from. `auth-file` is a machine's own
+ * `~/.commandcode/auth.json`; it never joins the pool now, so it only appears in
+ * rows kept for older payloads.
+ */
 export const accountSourceSchema = z.enum(["gui", "settings", "env", "auth-file"]);
 export const accountStatusKindSchema = z.enum([
   "ready",
@@ -97,7 +102,6 @@ export type HostView = z.infer<typeof hostViewSchema>;
 export const accountsStatePayloadSchema = z.object({
   accounts: z.array(accountViewSchema),
   strategy: accountStrategySchema,
-  includeLocalAuth: z.boolean(),
   visionModel: z.string(),
   visionModelOptions: z.array(visionModelOptionSchema),
   baseURL: z.string(),
@@ -128,7 +132,6 @@ export const runtimeEntrySchema = z.object({
 export const hostRpcContract = defineRpcContract({
   get_host_status: {
     input: z.object({
-      includeLocalAuth: z.boolean().optional(),
       baseURL: z.string().optional(),
       refreshPlans: z.boolean().optional(),
       skipNetwork: z.boolean().optional(),
@@ -145,6 +148,16 @@ export const hostRpcContract = defineRpcContract({
       entries: z.record(z.string(), runtimeEntrySchema),
       plans: z.record(z.string(), detectedAccountPlanSchema),
     }),
+  },
+  /**
+   * The machine's own `~/.commandcode/auth.json`, for the Settings `This
+   * machine` row and for importing that key into the shared list. A machine
+   * without the file answers two nulls instead of failing, because "no login"
+   * is an answer the screen has to draw.
+   */
+  read_local_auth: {
+    input: z.object({}),
+    output: z.object({ apiKey: z.string().nullable(), label: z.string().nullable() }),
   },
   reset_cooldowns: {
     input: z.object({
@@ -208,7 +221,6 @@ export const serverRpcContract = defineRpcContract({
   accounts_set_strategy: {
     input: z.object({
       strategy: accountStrategySchema,
-      includeLocalAuth: z.boolean().optional(),
     }),
     output: accountsStatePayloadSchema,
   },
@@ -221,7 +233,6 @@ export const serverRpcContract = defineRpcContract({
   accounts_set_advanced: {
     input: z.object({
       strategy: accountStrategySchema.optional(),
-      includeLocalAuth: z.boolean().optional(),
       baseURL: z.string().trim().min(1).max(500).optional(),
       http1: z.boolean().optional(),
       maxTurns: z.number().int().min(1).max(1000).optional(),
@@ -238,6 +249,15 @@ export const serverRpcContract = defineRpcContract({
     input: z.object({
       hostId: z.string().trim().min(1),
     }),
+    output: accountsStatePayloadSchema,
+  },
+  /**
+   * Copy one machine's `cmd login` key into the shared list. The list is the
+   * only place a key is configured now, so the second import of the same file
+   * has to succeed without adding a duplicate.
+   */
+  accounts_import_local: {
+    input: z.object({ hostId: z.string() }),
     output: accountsStatePayloadSchema,
   },
   accounts_test: {

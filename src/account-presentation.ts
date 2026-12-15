@@ -5,8 +5,11 @@
  * answer them with one set of phrases instead of two.
  *
  * No React and no Node imports here: the settings UI and the host bridge both
- * import this module, and it must stay safe on either side.
+ * import this module, and it must stay safe on either side. The two contract
+ * types are imported as types only, so nothing from `zod` follows them in.
  */
+
+import type { AccountView, HostView } from "./shared-contract.js";
 
 export type AccountSource = "gui" | "settings" | "env" | "auth-file";
 
@@ -55,38 +58,6 @@ export function describeFailureCategory(category: string | null | undefined): st
   const trimmed = category.trim();
   if (trimmed.length === 0) return null;
   return FAILURE_CATEGORY_LABELS[trimmed] ?? trimmed;
-}
-
-/**
- * One badge for "this account will not serve a request right now", naming both
- * the reason and how long it lasts: `Cooling down · rate limit · 3m 20s`.
- * A ready account has no issue, so it has no badge.
- */
-export function describeAccountIssue(
-  account: {
-    enabled: boolean;
-    status: string;
-    cooldownReason: string | null;
-    cooldownUntil: number | null;
-  },
-  nowMs: number,
-): string | null {
-  if (!account.enabled || account.status === "disabled") return "Disabled";
-  if (account.status === "unauthorized") return "Invalid key";
-
-  const headline =
-    account.status === "exhausted"
-      ? "Exhausted"
-      : account.status === "cooldown"
-        ? "Cooling down"
-        : null;
-  if (headline === null) return null;
-
-  const parts = [headline];
-  const reason = describeFailureCategory(account.cooldownReason);
-  if (reason !== null) parts.push(reason);
-  if (account.cooldownUntil !== null) parts.push(formatRemaining(account.cooldownUntil, nowMs));
-  return parts.join(" · ");
 }
 
 /**
@@ -200,6 +171,148 @@ export function describeMachineSegments(hosts: ReadonlyArray<HostViewLike>): Mac
       primary: host.isPrimary,
     };
   });
+}
+
+/**
+ * The mark `describeMachineSegments` puts in front of a machine's detail. The
+ * CLI's `Machines` line runs those segments in a row where the tick earns its
+ * place; a picker option has no room for it.
+ */
+const MACHINE_DETAIL_MARK = /^[✓✕]\s*/;
+
+/** One option of the Settings `Machine` picker: `<name> · <what it can serve>`. */
+export function describeMachineOption(host: HostView): string {
+  const [segment] = describeMachineSegments([host]);
+  const detail = segment === undefined ? "offline" : segment.detail.replace(MACHINE_DETAIL_MARK, "");
+  return `${host.name} · ${detail}`;
+}
+
+/**
+ * The rows the settings list draws from the shared list. `auth-file` is not one
+ * of them: that key belongs to a machine rather than to the list, so the
+ * screen's `This machine` section reports it — and offers to import it —
+ * instead of drawing the same key twice.
+ */
+export function poolAccountRows(accounts: ReadonlyArray<AccountView>): AccountView[] {
+  return accounts.filter((account) => account.source !== "auth-file");
+}
+
+/**
+ * What one row of that list says about the key itself, as opposed to what one
+ * machine reports about using it. How long a cooldown still runs is that
+ * machine's own business and is drawn by `This machine`; a key the gateway
+ * rejected is rejected everywhere, and a disabled key is disabled everywhere, so
+ * those two are the whole of the list's own state.
+ */
+export interface AccountRowFacts {
+  /** The one chip the row carries: `invalid key`, or nothing at all. */
+  badge: string | null;
+  /** A disabled key stays listed, grayed out, with `Enable` to bring it back. */
+  muted: boolean;
+}
+
+export function describeAccountRow(account: {
+  enabled: boolean;
+  status: string;
+}): AccountRowFacts {
+  return {
+    badge: account.status === "unauthorized" ? "invalid key" : null,
+    muted: !account.enabled || account.status === "disabled",
+  };
+}
+
+/**
+ * `present` means this machine has a `~/.commandcode/auth.json` to import;
+ * `missing` means it has none. Whether the imported key is cooling down is the
+ * machine's own row, reported by `describeMachineState`, not a property of the
+ * login itself.
+ */
+export type LocalLoginState = "present" | "missing";
+
+/** The `cmd login` row of the Settings `This machine` section. */
+export interface LocalLoginRow {
+  state: LocalLoginState;
+  label: string | null;
+  keyPreview: string | null;
+}
+
+/**
+ * `cmd login` as the machine reports it: the key to import, named the way
+ * `cmd login` wrote it, or nothing at all. No machine answered means nothing to
+ * import, so it reads the same as a machine without the file.
+ */
+export function describeLocalLoginRow(host: HostView | null): LocalLoginRow {
+  if (host === null || !host.localAuthPresent) {
+    return { state: "missing", label: null, keyPreview: null };
+  }
+  return {
+    state: "present",
+    label: host.localAuthLabel,
+    keyPreview: host.localAuthKeyPreview,
+  };
+}
+
+/**
+ * One key that is out on that machine. The countdown belongs to the machine, so
+ * the control that clears it does too: `Reset` answers for this fingerprint.
+ */
+export interface CoolingRow {
+  /** The account's label, the way the list names it. */
+  label: string;
+  /** `3m 20s`, or `3m 20s (rate limit)` when the reason is known. */
+  detail: string;
+  /** The key the cooldown belongs to; `Reset` clears that one. */
+  fingerprint: string;
+}
+
+/**
+ * What one machine reports beyond the shared list: the account that would serve
+ * there, and the keys it is refusing right now. The account list is shared, but
+ * these three answers are that machine's own, so they are read from its view
+ * and the rows it reported instead of from the list itself.
+ */
+export interface MachineStateRows {
+  /** The account a turn would use there; null when nothing is selected yet. */
+  serving: string | null;
+  /** One per key cooling down on that machine. */
+  cooling: CoolingRow[];
+  /** Labels of keys the gateway rejected there. */
+  invalid: string[];
+}
+
+/**
+ * The `This machine` section's three rows, ready to print. A machine that never
+ * answered has no state to report, so the caller gets empty rows and an empty
+ * `serving` instead of a list of keys that belong to some other machine.
+ */
+export function describeMachineState(
+  accounts: ReadonlyArray<AccountView>,
+  host: HostView | null,
+  now: number,
+): MachineStateRows {
+  if (host === null) return { serving: null, cooling: [], invalid: [] };
+
+  const cooling: CoolingRow[] = [];
+  const invalid: string[] = [];
+  for (const account of accounts) {
+    if (account.status === "unauthorized") {
+      invalid.push(account.label);
+      continue;
+    }
+    if (account.status !== "cooldown" && account.status !== "exhausted") continue;
+    // A cooldown that already ran out is a ready key; it keeps its status until
+    // the next turn rewrites it, so the clock decides whether it is listed.
+    if (account.cooldownUntil === null || account.cooldownUntil <= now) continue;
+    const remaining = formatRemaining(account.cooldownUntil, now);
+    const reason = describeFailureCategory(account.cooldownReason);
+    cooling.push({
+      label: account.label,
+      detail: reason === null ? remaining : `${remaining} (${reason})`,
+      fingerprint: account.fingerprint,
+    });
+  }
+
+  return { serving: host.activeLabel, cooling, invalid };
 }
 
 function soonestCooldown(

@@ -52,7 +52,6 @@ interface StoredAccountsFile {
 
 interface StoredPluginConfig {
   strategy: AccountStrategy;
-  includeLocalAuth: boolean;
   visionModel: string;
   baseURL: string;
   http1: boolean;
@@ -263,9 +262,6 @@ function toHostView(
   if (run.reachable) {
     for (const account of accounts) {
       if (!account.enabled) continue;
-      // A `cmd login` account belongs to the machine that has the file; it is
-      // reported through `localAuthPresent`, not counted as pool coverage.
-      if (account.source === "auth-file") continue;
       const status = statusFromEntry(account.enabled, snapshot.entries[account.fingerprint], now);
       if (status === "ready") readyCount += 1;
       else if (status === "cooldown" || status === "exhausted") cooldownCount += 1;
@@ -291,7 +287,6 @@ function toHostView(
 function defaultConfig(): StoredPluginConfig {
   return {
     strategy: "failover",
-    includeLocalAuth: true,
     visionModel: "same",
     baseURL: DEFAULT_BASE_URL,
     http1: true,
@@ -310,7 +305,6 @@ interface HostEntry {
 }
 
 interface HostStatusCallArgs {
-  includeLocalAuth: boolean;
   baseURL: string;
   refreshPlans: boolean;
 }
@@ -341,14 +335,13 @@ export async function fetchHostSnapshots(
     listHosts(): Promise<HostEntry[]>;
     status(hostId: string, args: HostStatusCallArgs): Promise<HostStatusSnapshot>;
   },
-  args: { includeLocalAuth: boolean; baseURL: string; refreshPlans?: boolean },
+  args: { baseURL: string; refreshPlans?: boolean },
 ): Promise<HostRun[]> {
   const refreshPlans = args.refreshPlans === true;
   const hosts = (await deps.listHosts()).filter((host) => host.connected);
   if (hosts.length === 0) return [];
 
   const callArgs = (refresh: boolean) => ({
-    includeLocalAuth: args.includeLocalAuth,
     baseURL: args.baseURL,
     refreshPlans: refresh,
   });
@@ -381,7 +374,6 @@ export default async function plugin(bb: BbPluginApi) {
     if (saved && typeof saved === "object") {
       config = {
         strategy: normalizeStrategy(saved.strategy),
-        includeLocalAuth: saved.includeLocalAuth !== false,
         visionModel:
           typeof saved.visionModel === "string" && saved.visionModel.trim()
             ? saved.visionModel.trim()
@@ -404,8 +396,6 @@ export default async function plugin(bb: BbPluginApi) {
   async function saveConfig(patch: Partial<StoredPluginConfig>): Promise<StoredPluginConfig> {
     config = {
       strategy: patch.strategy !== undefined ? normalizeStrategy(patch.strategy) : config.strategy,
-      includeLocalAuth:
-        patch.includeLocalAuth !== undefined ? patch.includeLocalAuth : config.includeLocalAuth,
       visionModel:
         patch.visionModel !== undefined
           ? patch.visionModel.trim() || "same"
@@ -489,7 +479,6 @@ export default async function plugin(bb: BbPluginApi) {
   /** One host only, for `accounts_host_state`. Null when bb no longer lists it. */
   async function fetchHostSnapshotFor(
     hostId: string,
-    includeLocalAuth: boolean,
     baseURL: string,
     refreshPlans = false,
   ): Promise<HostRun | null> {
@@ -498,15 +487,48 @@ export default async function plugin(bb: BbPluginApi) {
     if (!host.connected) {
       return { id: host.id, name: host.name, reachable: false, snapshot: unreachableSnapshot() };
     }
-    const snapshot = await callHostStatus(host.id, { includeLocalAuth, baseURL, refreshPlans }).catch(
-      () => null,
-    );
+    const snapshot = await callHostStatus(host.id, { baseURL, refreshPlans }).catch(() => null);
     return {
       id: host.id,
       name: host.name,
       reachable: snapshot !== null,
       snapshot: snapshot ?? unreachableSnapshot(),
     };
+  }
+
+  /**
+   * Copy one machine's `cmd login` key into the shared list.
+   *
+   * The list is the only place a key is configured now, and a click that lands
+   * twice is the expected second click rather than a failure, so a key that is
+   * already listed counts as success. Everything else answers with a message
+   * the settings screen shows as-is: no file on that machine, or a key bb could
+   * not store.
+   */
+  async function importLocalAuth(host: HostEntry): Promise<void> {
+    const local = await hostClient
+      .call("read_local_auth", {}, { hostId: host.id, timeoutMs: HOST_STATUS_TIMEOUT_MS })
+      .catch(() => null);
+    if (local === null) throw new Error(`Host ${host.name} did not answer.`);
+
+    const apiKey = local.apiKey?.trim() ?? "";
+    if (apiKey === "") throw new Error("This machine has no cmd login.");
+
+    const fingerprint = fingerprintKey(apiKey);
+    const listed = accountStore.list().some((acct) => fingerprintKey(acct.apiKey) === fingerprint);
+    if (listed) return;
+    // The label follows what `cmd login` wrote; a file without a user name
+    // still gets a label the user can tell apart from another machine's.
+    const label = local.label?.trim() || `cmd login (${host.name})`;
+    try {
+      accountStore.add({ label, apiKey });
+    } catch (error) {
+      // A save that failed after the account joined the list in memory is not
+      // a second failure: the import did happen.
+      if (!accountStore.list().some((acct) => fingerprintKey(acct.apiKey) === fingerprint)) {
+        throw error;
+      }
+    }
   }
 
   async function refreshServerKeyPlans(
@@ -550,7 +572,6 @@ export default async function plugin(bb: BbPluginApi) {
         ? await fetchHostSnapshots(
             { listHosts, status: callHostStatus },
             {
-              includeLocalAuth: config.includeLocalAuth,
               baseURL: config.baseURL,
               refreshPlans: opts?.refreshPlans,
             },
@@ -558,7 +579,6 @@ export default async function plugin(bb: BbPluginApi) {
         : [
             await fetchHostSnapshotFor(
               onlyHostId,
-              config.includeLocalAuth,
               config.baseURL,
               opts?.refreshPlans,
             ),
@@ -589,7 +609,6 @@ export default async function plugin(bb: BbPluginApi) {
 
     const accounts: AccountView[] = [];
     const seen = new Set<string>();
-    const disabledFingerprints = new Set<string>();
 
     const toView = (params: {
       id: string;
@@ -639,7 +658,6 @@ export default async function plugin(bb: BbPluginApi) {
 
     for (const acct of accountStore.list()) {
       const fp = fingerprintKey(acct.apiKey);
-      if (!acct.enabled) disabledFingerprints.add(fp);
       if (seen.has(fp)) continue;
       seen.add(fp);
       accounts.push(
@@ -655,24 +673,6 @@ export default async function plugin(bb: BbPluginApi) {
       );
     }
 
-    if (config.includeLocalAuth && hostSnap.localAuth?.present && hostSnap.localAuth.fingerprint) {
-      const fp = hostSnap.localAuth.fingerprint;
-      if (!seen.has(fp)) {
-        seen.add(fp);
-        accounts.push(
-          toView({
-            id: `local:${fp}`,
-            label: hostSnap.localAuth.label ?? "cmd login",
-            keyPreview: hostSnap.localAuth.keyPreview ?? "***",
-            fingerprint: fp,
-            source: "auth-file",
-            enabled: !disabledFingerprints.has(fp),
-            editable: false,
-          }),
-        );
-      }
-    }
-
     const activePlans = accounts
       .filter((a) => a.enabled && (a.planId || a.hasExtraCredits))
       .map((a) => ({ planId: a.planId, hasExtraCredits: a.hasExtraCredits }));
@@ -686,7 +686,6 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       accounts,
       strategy: config.strategy,
-      includeLocalAuth: config.includeLocalAuth,
       visionModel: config.visionModel,
       visionModelOptions,
       baseURL: config.baseURL,
@@ -780,7 +779,6 @@ export default async function plugin(bb: BbPluginApi) {
         "COMMANDCODE_API_KEYS",
         "COMMANDCODE_ACCOUNTS",
         "COMMANDCODE_ACCOUNT_STRATEGY",
-        "COMMANDCODE_INCLUDE_LOCAL_AUTH",
         "COMMANDCODE_VISION_MODEL",
         "COMMAND_CODE_API_KEY",
         "COMMAND_CODE_API_KEYS",
@@ -792,7 +790,6 @@ export default async function plugin(bb: BbPluginApi) {
         http1: config.http1,
         maxTurns: config.maxTurns,
         accountStrategy: config.strategy,
-        includeLocalAuth: config.includeLocalAuth,
         visionModel: config.visionModel,
       };
     },
@@ -810,11 +807,6 @@ export default async function plugin(bb: BbPluginApi) {
         name: "COMMANDCODE_ACCOUNT_STRATEGY",
         value: config.strategy,
         reason: "Command Code API account switching strategy",
-      },
-      {
-        name: "COMMANDCODE_INCLUDE_LOCAL_AUTH",
-        value: config.includeLocalAuth ? "true" : "false",
-        reason: "Include local ~/.commandcode/auth.json",
       },
       {
         name: "COMMANDCODE_VISION_MODEL",
@@ -865,6 +857,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return buildAccountsPayload({ hostId: input.hostId });
     },
+    accounts_import_local: async (input) => {
+      const host = (await listHosts()).find((entry) => entry.id === input.hostId);
+      if (host === undefined) throw new Error(`Unknown host: ${input.hostId}`);
+      if (!host.connected) throw new Error(`Host ${host.name} is not connected.`);
+      await importLocalAuth(host);
+      bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      return buildAccountsPayload();
+    },
     accounts_add: async (input) => {
       accountStore.add(input);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
@@ -886,10 +886,7 @@ export default async function plugin(bb: BbPluginApi) {
       return buildAccountsPayload();
     },
     accounts_set_strategy: async (input) => {
-      await saveConfig({
-        strategy: input.strategy,
-        ...(input.includeLocalAuth !== undefined ? { includeLocalAuth: input.includeLocalAuth } : {}),
-      });
+      await saveConfig({ strategy: input.strategy });
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
       return buildAccountsPayload();
     },
@@ -1082,47 +1079,48 @@ export default async function plugin(bb: BbPluginApi) {
           });
         }
 
-        if (config.includeLocalAuth) {
-          let hosts: Awaited<ReturnType<typeof bb.sdk.hosts.list>> = [];
+        // Each connected machine also reports its own `cmd login` file: that
+        // key is not in the shared list until the machine imports it, but its
+        // quota is still that machine's own usage.
+        let hosts: Awaited<ReturnType<typeof bb.sdk.hosts.list>> = [];
+        try {
+          hosts = await bb.sdk.hosts.list();
+        } catch {
+          hosts = [];
+        }
+        const activeHosts = hosts.filter(
+          (h) => h.status === "connected" && h.lifecycle.phase === "active",
+        );
+        for (const h of activeHosts) {
+          let localPresent = false;
+          let localFp: string | null = null;
           try {
-            hosts = await bb.sdk.hosts.list();
+            const snap = await hostClient.call(
+              "get_host_status",
+              { baseURL: config.baseURL, skipNetwork: true },
+              { hostId: h.id, timeoutMs: 4_000 },
+            );
+            localPresent = snap.localAuth.present;
+            localFp = snap.localAuth.fingerprint;
           } catch {
-            hosts = [];
+            // If host status isn't reachable quickly, still expose when no GUI keys exist.
+            localPresent = enabledGui.length === 0;
           }
-          const activeHosts = hosts.filter(
-            (h) => h.status === "connected" && h.lifecycle.phase === "active",
-          );
-          for (const h of activeHosts) {
-            let localPresent = false;
-            let localFp: string | null = null;
-            try {
-              const snap = await hostClient.call(
-                "get_host_status",
-                { includeLocalAuth: true, baseURL: config.baseURL, skipNetwork: true },
-                { hostId: h.id, timeoutMs: 4_000 },
-              );
-              localPresent = snap.localAuth.present;
-              localFp = snap.localAuth.fingerprint;
-            } catch {
-              // If host status isn't reachable quickly, still expose when no GUI keys exist.
-              localPresent = enabledGui.length === 0;
-            }
-            const isDuplicateOrDisabled =
-              localFp !== null &&
-              (guiFingerprints.has(localFp) || disabledFingerprints.has(localFp));
-            if ((localPresent && !isDuplicateOrDisabled) || (enabledGui.length === 0 && !isDuplicateOrDisabled)) {
-              resources.push({
-                accountKey: null,
-                id: `host:${h.id}`,
-                providerId: PROVIDER_ID,
-                label: PROVIDER_DISPLAY_NAME,
-                scope: {
-                  kind: "host",
-                  hostId: h.id,
-                  hostName: h.name || h.id,
-                },
-              });
-            }
+          const isDuplicateOrDisabled =
+            localFp !== null &&
+            (guiFingerprints.has(localFp) || disabledFingerprints.has(localFp));
+          if ((localPresent && !isDuplicateOrDisabled) || (enabledGui.length === 0 && !isDuplicateOrDisabled)) {
+            resources.push({
+              accountKey: null,
+              id: `host:${h.id}`,
+              providerId: PROVIDER_ID,
+              label: PROVIDER_DISPLAY_NAME,
+              scope: {
+                kind: "host",
+                hostId: h.id,
+                hostName: h.name || h.id,
+              },
+            });
           }
         }
 
@@ -1173,13 +1171,12 @@ export default async function plugin(bb: BbPluginApi) {
             const snap = await hostClient.call(
               "get_host_status",
               {
-                includeLocalAuth: config.includeLocalAuth,
                 baseURL: config.baseURL,
                 refreshPlans: input.refresh,
               },
               { hostId, timeoutMs: 7_000 },
             );
-            if (!config.includeLocalAuth || !snap.localAuth.present || !snap.localAuth.fingerprint) {
+            if (!snap.localAuth.present || !snap.localAuth.fingerprint) {
               return formatUsageV1Resource({ status: "unauthenticated" });
             }
             const plan = snap.plans[snap.localAuth.fingerprint];

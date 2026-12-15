@@ -70,7 +70,7 @@ function makeSession(dir: string, baseURL: string, threadId: string): LiveThread
           { id: "a1", label: "First", apiKey: "key_first", enabled: true },
         ]),
       },
-      providerOptions: { baseURL, http1: true, includeLocalAuth: false },
+      providerOptions: { baseURL, http1: true },
     },
     dynamicTools: [],
     disallowedTools: new Set(),

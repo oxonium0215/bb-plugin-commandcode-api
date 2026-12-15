@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import {
   BRIDGE_INBOUND_REQUEST_METHODS,
@@ -43,7 +40,11 @@ import {
   resolveSharedStateFile,
 } from "./src/account-state.js";
 import { runAgentTurn, type LiveThreadSession } from "./src/agent.js";
-import { readLocalAuthMetadata, resolveCommandCodeAccountPool } from "./src/auth.js";
+import {
+  readLocalAuthKey,
+  readLocalAuthMetadata,
+  resolveCommandCodeAccountPool,
+} from "./src/auth.js";
 import { parseProviderCheckpointId, resolveCheckpointSlice } from "./src/checkpoints.js";
 import { PROVIDER_FORK_CAPABILITY, PROVIDER_PERMISSION_MODES } from "./src/capabilities.js";
 import { trimTrailingDanglingToolCalls } from "./src/tool-repair.js";
@@ -280,11 +281,8 @@ async function resolveMaintenanceAccountContext(
       ? rawOpts.baseURL.trim()
       : DEFAULT_BASE_URL;
   const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
-  const includeLocalAuth =
-    typeof rawOpts?.includeLocalAuth === "boolean" ? rawOpts.includeLocalAuth : true;
   const pool = resolveCommandCodeAccountPool({
     envVars: params.envVars,
-    includeLocalAuth,
   });
   const acctStore = getAccountStore();
   await ensureAccountPlans({
@@ -422,11 +420,8 @@ async function handleRequest(request: { id: string | number; method: string; par
           ? rawOpts.baseURL.trim()
           : DEFAULT_BASE_URL;
       const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
-      const includeLocalAuth =
-        typeof rawOpts?.includeLocalAuth === "boolean" ? rawOpts.includeLocalAuth : true;
       const pool = resolveCommandCodeAccountPool({
         envVars: parsed.data.envVars,
-        includeLocalAuth,
       });
       const plans = await ensureAccountPlans({
         accounts: pool.accounts,
@@ -890,29 +885,16 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
   onSigint: shutdownAll,
 });
 
-function readRawLocalAuthKey(): string | null {
-  try {
-    const parsed = JSON.parse(
-      readFileSync(join(homedir(), ".commandcode", "auth.json"), "utf8"),
-    ) as { apiKey?: unknown };
-    return typeof parsed.apiKey === "string" && parsed.apiKey.trim().length > 0
-      ? parsed.apiKey.trim()
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 export default experimental_defineHostEntry({
   contract: hostRpcContract,
   handlers: {
     get_host_status: async (input, context) => {
       const store = storeForDataDir(context.experimental_paths.dataDir);
       const localAuth = readLocalAuthMetadata();
-      if (!input.skipNetwork && input.includeLocalAuth !== false && localAuth.present && localAuth.fingerprint) {
+      if (!input.skipNetwork && localAuth.present && localAuth.fingerprint) {
         const cached = store.getPlanInfo(localAuth.fingerprint);
         if (input.refreshPlans || !isPlanCacheFresh(cached)) {
-          const localKey = readRawLocalAuthKey();
+          const localKey = readLocalAuthKey().apiKey;
           if (localKey) {
             const detected = await detectAccountPlan({
               fingerprint: localAuth.fingerprint,
@@ -938,8 +920,14 @@ export default experimental_defineHostEntry({
       store.resetCooldowns(input.fingerprint);
       return { ok: true };
     },
+    /**
+     * This machine's own `cmd login` file, as the server needs it to copy the
+     * key into the shared list. A machine without the file answers two nulls:
+     * "no login here" is an answer, not a failure.
+     */
+    read_local_auth: async () => readLocalAuthKey(),
     test_account: async (input, context) => {
-      const key = input.apiKey?.trim() || (input.useLocalAuth ? readRawLocalAuthKey() : null);
+      const key = input.apiKey?.trim() || (input.useLocalAuth ? readLocalAuthKey().apiKey : null);
       if (!key) {
         return {
           ok: false,

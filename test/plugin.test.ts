@@ -12,7 +12,7 @@ import {
   maskApiKey,
 } from "../src/account-state.js";
 import { runAgentTurn, type LiveThreadSession } from "../src/agent.js";
-import { resolveCommandCodeAccountPool, resolveCommandCodeAuth } from "../src/auth.js";
+import { readLocalAuthKey, resolveCommandCodeAccountPool } from "../src/auth.js";
 import { clientSchema, dropNullArguments, parseRetryAfterMs } from "../src/gateway.js";
 import { parseModelsMarkdown, pickBestVisionModel } from "../src/models.js";
 import {
@@ -92,23 +92,32 @@ describe("bb-plugin-commandcode-api", () => {
     expect(map.get("anthropic/claude-opus-4")?.minPlan).toBe("Max");
   });
 
-  it("resolves auth from env or ~/.commandcode/auth.json", () => {
+  it("resolves the pool from env and never from ~/.commandcode/auth.json", () => {
     const home = makeTempDir();
-    expect(resolveCommandCodeAuth(undefined, home).apiKey).toBeNull();
-    expect(resolveCommandCodeAuth({ COMMANDCODE_API_KEY: "user_env" }, home)).toEqual({
-      apiKey: "user_env",
-      accountLabel: null,
-      source: "env",
-    });
+    // Explicit env only: a `COMMANDCODE_API_KEY` exported by whoever runs the
+    // tests would otherwise be indistinguishable from the one added below.
+    for (const name of ["COMMANDCODE_API_KEY", "COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEYS", "COMMAND_CODE_API_KEYS", "COMMANDCODE_ACCOUNTS"]) {
+      delete process.env[name];
+    }
 
+    expect(resolveCommandCodeAccountPool({ envVars: {}, homeDir: home }).accounts).toEqual([]);
+    expect(
+      resolveCommandCodeAccountPool({ envVars: { COMMANDCODE_API_KEY: "user_env" }, homeDir: home })
+        .accounts.map((a) => [a.apiKey, a.source]),
+    ).toEqual([["user_env", "env"]]);
+
+    // `cmd login` on this machine is reported, but the key stays out of the
+    // pool until the screen imports it.
     const authDir = join(home, ".commandcode");
     mkdirSync(authDir, { recursive: true });
     writeFileSync(join(authDir, "auth.json"), JSON.stringify({ apiKey: "user_file", userName: "yugo" }));
-    expect(resolveCommandCodeAuth(undefined, home)).toEqual({
-      apiKey: "user_file",
-      accountLabel: "yugo",
-      source: "auth-file",
-    });
+    const pool = resolveCommandCodeAccountPool({ envVars: {}, homeDir: home });
+    expect(pool.accounts).toEqual([]);
+    expect(pool.localAuth).toMatchObject({ present: true, label: "yugo" });
+    expect(
+      resolveCommandCodeAccountPool({ envVars: { COMMANDCODE_API_KEY: "user_env" }, homeDir: home })
+        .accounts.map((a) => a.apiKey),
+    ).toEqual(["user_env"]);
   });
 
   it("executes builtin read/write/edit/grep/glob tools and enforces workspace bounds", async () => {
@@ -253,6 +262,25 @@ describe("bb-plugin-commandcode-api", () => {
     expect(compactHistory(grown as never, { maxImageBytes: 3_000 })).toBe(grown);
   });
 
+  it("reads what cmd login wrote so the machine can import it", () => {
+    const home = makeTempDir();
+    // No file at all is an answer, not an error: there is nothing to import.
+    expect(readLocalAuthKey(home)).toEqual({ apiKey: null, label: null });
+
+    const authDir = join(home, ".commandcode");
+    mkdirSync(authDir, { recursive: true });
+    writeFileSync(join(authDir, "auth.json"), JSON.stringify({ apiKey: "user_local", userName: "yugo" }));
+    expect(readLocalAuthKey(home)).toEqual({ apiKey: "user_local", label: "yugo" });
+
+    // `userId` stands in when the file has no user name.
+    writeFileSync(join(authDir, "auth.json"), JSON.stringify({ apiKey: "user_local", userId: "u-1" }));
+    expect(readLocalAuthKey(home)).toEqual({ apiKey: "user_local", label: "u-1" });
+
+    // A file without a key has nothing to import.
+    writeFileSync(join(authDir, "auth.json"), JSON.stringify({ userName: "yugo" }));
+    expect(readLocalAuthKey(home)).toEqual({ apiKey: null, label: null });
+  });
+
   it("resolves deduplicated multi-account pool and respects disabled fingerprints", () => {
     const home = makeTempDir();
     const authDir = join(home, ".commandcode");
@@ -268,14 +296,16 @@ describe("bb-plugin-commandcode-api", () => {
         COMMANDCODE_API_KEYS: "user_gui_1, user_extra_2",
       },
       homeDir: home,
-      includeLocalAuth: true,
     });
 
+    // `~/.commandcode/auth.json` is not a pool source: that key belongs to one
+    // machine and reaches the list only when the machine imports it.
     expect(pool.accounts.map((a) => [a.label, a.apiKey, a.source])).toEqual([
       ["Primary", "user_gui_1", "gui"],
       ["Env Key #2", "user_extra_2", "env"],
-      ["localUser", "user_local_key", "auth-file"],
     ]);
+    // It is still reported, because the settings row has to offer it.
+    expect(pool.localAuth).toMatchObject({ present: true, label: "localUser" });
     expect(maskApiKey("user_1234567890abcd")).toBe("user_1...abcd");
   });
 
@@ -510,7 +540,7 @@ describe("bb-plugin-commandcode-api", () => {
               { id: "a_goat", label: "GoatKey", apiKey: "key_goat", enabled: true },
             ]),
           },
-          providerOptions: { baseURL, http1: true, includeLocalAuth: false, visionModel: "claude-haiku-5-5" },
+          providerOptions: { baseURL, http1: true, visionModel: "claude-haiku-5-5" },
         },
         dynamicTools: [],
         disallowedTools: new Set(),
@@ -611,7 +641,7 @@ describe("bb-plugin-commandcode-api", () => {
               { id: "a2", label: "Second", apiKey: "key_second", enabled: true },
             ]),
           },
-          providerOptions: { baseURL, http1: true, includeLocalAuth: false },
+          providerOptions: { baseURL, http1: true },
         },
         dynamicTools: [],
         disallowedTools: new Set(),

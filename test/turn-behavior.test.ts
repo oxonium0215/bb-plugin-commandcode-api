@@ -26,7 +26,7 @@ function makeSession(dir: string, baseURL: string, threadId: string): LiveThread
       envVars: {
         COMMANDCODE_ACCOUNTS: JSON.stringify([{ id: "a1", label: "Only", apiKey: "key_only", enabled: true }]),
       },
-      providerOptions: { baseURL, http1: true, includeLocalAuth: false },
+      providerOptions: { baseURL, http1: true },
     },
     dynamicTools: [],
     disallowedTools: new Set(),
