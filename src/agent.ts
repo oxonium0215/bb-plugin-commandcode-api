@@ -17,6 +17,7 @@ import {
   type AccountStrategy,
 } from "./account-state.js";
 import { resolveCommandCodeAccountPool } from "./auth.js";
+import { getSyncedAccounts } from "./pool-cache.js";
 import {
   resolveEscalationPolicy,
   type ApprovalAnswer,
@@ -511,6 +512,7 @@ export async function runAgentTurn(args: {
   const accountStore = args.accountStore ?? new AccountStateStore();
   const pool = resolveCommandCodeAccountPool({
     envVars: options.envVars,
+    fallbackAccounts: getSyncedAccounts(),
   });
 
   const turnStats = { steps: 0, start: { ...session.totalUsage } };

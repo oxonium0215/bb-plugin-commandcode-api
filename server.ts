@@ -102,6 +102,8 @@ interface HostRun {
 
 /** Per host, not per pool: three machines answer in parallel. */
 const HOST_STATUS_TIMEOUT_MS = 3_000;
+/** A push carries one small JSON body; a machine that cannot take it is simply retried. */
+const PUSH_POOL_TIMEOUT_MS = 3_000;
 
 class ServerAccountStore {
   private readonly filePath: string | null;
@@ -444,6 +446,37 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function listConnectedHostIds(): Promise<string[]> {
     return (await listHosts()).filter((host) => host.connected).map((host) => host.id);
+  }
+
+  /**
+   * Send the shared list to every connected machine.
+   *
+   * BB hands a provider process its contributed env once, at start, so a machine
+   * that was already running when a key was added would keep resolving an empty
+   * pool: every turn failing with "No Command Code accounts" while the list on
+   * screen shows a ready key. The push makes an added or imported key take
+   * effect without a restart.
+   */
+  async function pushPoolToHosts(): Promise<void> {
+    const accounts = accountStore
+      .list()
+      .filter((account) => account.enabled && account.apiKey.trim().length > 0)
+      .map((account) => ({ id: account.id, label: account.label, apiKey: account.apiKey }));
+    const hostIds = await listConnectedHostIds();
+    await Promise.all(
+      hostIds.map(async (hostId) => {
+        try {
+          await hostClient.call(
+            "sync_pool",
+            { accounts },
+            { hostId, timeoutMs: PUSH_POOL_TIMEOUT_MS },
+          );
+        } catch {
+          // A machine that misses the push keeps the pool it resolved at start;
+          // the next change (or the next process) brings it up to date.
+        }
+      }),
+    );
   }
 
   /** The server's own state, used when no host answers at all. */
@@ -864,26 +897,31 @@ export default async function plugin(bb: BbPluginApi) {
       if (!host.connected) throw new Error(`Host ${host.name} is not connected.`);
       await importLocalAuth(host);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      await pushPoolToHosts();
       return buildAccountsPayload();
     },
     accounts_add: async (input) => {
       accountStore.add(input);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      await pushPoolToHosts();
       return buildAccountsPayload();
     },
     accounts_update: async (input) => {
       accountStore.update(input);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      await pushPoolToHosts();
       return buildAccountsPayload();
     },
     accounts_remove: async (input) => {
       accountStore.remove(input.id);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      await pushPoolToHosts();
       return buildAccountsPayload();
     },
     accounts_reorder: async (input) => {
       accountStore.reorder(input.ids);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});
+      await pushPoolToHosts();
       return buildAccountsPayload();
     },
     accounts_set_strategy: async (input) => {
@@ -1213,4 +1251,14 @@ export default async function plugin(bb: BbPluginApi) {
   bb.log.info(
     `Registered ${PROVIDER_ID} provider (http1=${config.http1}, accounts=${accountStore.list().length})`,
   );
+
+  // A plugin reload restarts the server but not the machines' provider processes,
+  // which still hold the env they were started with. Push once now and once after
+  // the hosts have had time to reconnect, so an already-running machine serves the
+  // current list without waiting for the next account change.
+  for (const delayMs of [0, 5_000]) {
+    setTimeout(() => {
+      void pushPoolToHosts();
+    }, delayMs).unref?.();
+  }
 }

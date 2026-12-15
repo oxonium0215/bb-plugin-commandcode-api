@@ -132,6 +132,13 @@ function parseApiKeyList(raw: string | null): string[] {
 export function resolveCommandCodeAccountPool(options?: {
   envVars?: Record<string, string | undefined>;
   homeDir?: string;
+  /**
+   * The shared list as the server last pushed it. Used only when the env names
+   * no account at all: a process that started before a key was added still has
+   * the env it was given, and this is what keeps its pool current without a
+   * restart.
+   */
+  fallbackAccounts?: ReadonlyArray<{ id: string; label: string; apiKey: string }>;
 }): AccountPoolResolution {
   const envVars = options?.envVars;
   const homeDir = options?.homeDir ?? homedir();
@@ -223,6 +230,19 @@ export function resolveCommandCodeAccountPool(options?: {
         label: `Env Key #${accounts.length + 1}`,
         apiKey: k,
         source: "env",
+        enabled: true,
+      });
+    }
+  }
+
+  // 4. The shared list the server pushed, when the env named no account at all
+  if (accounts.length === 0 && options?.fallbackAccounts !== undefined) {
+    for (const item of options.fallbackAccounts) {
+      pushAccount({
+        id: item.id,
+        label: item.label,
+        apiKey: item.apiKey,
+        source: "gui",
         enabled: true,
       });
     }

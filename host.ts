@@ -33,6 +33,7 @@ import {
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import { describePoolStatus } from "./src/account-presentation.js";
+import { getSyncedAccounts, setSyncedAccounts } from "./src/pool-cache.js";
 import {
   AccountStateStore,
   ensureAccountPlans,
@@ -283,6 +284,7 @@ async function resolveMaintenanceAccountContext(
   const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
   const pool = resolveCommandCodeAccountPool({
     envVars: params.envVars,
+    fallbackAccounts: getSyncedAccounts(),
   });
   const acctStore = getAccountStore();
   await ensureAccountPlans({
@@ -422,6 +424,7 @@ async function handleRequest(request: { id: string | number; method: string; par
       const http1 = typeof rawOpts?.http1 === "boolean" ? rawOpts.http1 : true;
       const pool = resolveCommandCodeAccountPool({
         envVars: parsed.data.envVars,
+        fallbackAccounts: getSyncedAccounts(),
       });
       const plans = await ensureAccountPlans({
         accounts: pool.accounts,
@@ -918,6 +921,15 @@ export default experimental_defineHostEntry({
     reset_cooldowns: async (input, context) => {
       const store = storeForDataDir(context.experimental_paths.dataDir);
       store.resetCooldowns(input.fingerprint);
+      return { ok: true };
+    },
+    /**
+     * The shared list, as the server last pushed it. BB gives a provider process
+     * its contributed env once, at start: a machine that was already running
+     * when a key was added would otherwise keep resolving an empty pool.
+     */
+    sync_pool: async (input) => {
+      setSyncedAccounts(input.accounts);
       return { ok: true };
     },
     /**

@@ -159,6 +159,20 @@ export const hostRpcContract = defineRpcContract({
     input: z.object({}),
     output: z.object({ apiKey: z.string().nullable(), label: z.string().nullable() }),
   },
+  /**
+   * The shared account list, pushed to a machine. BB hands a provider process
+   * its contributed env once, at start, so a process that was already running
+   * when a key was added would keep serving an empty pool: this push is what
+   * makes an added or imported key take effect without a restart.
+   */
+  sync_pool: {
+    input: z.object({
+      accounts: z.array(
+        z.object({ id: z.string(), label: z.string(), apiKey: z.string().min(1) }),
+      ),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
   reset_cooldowns: {
     input: z.object({
       fingerprint: z.string().optional(),
