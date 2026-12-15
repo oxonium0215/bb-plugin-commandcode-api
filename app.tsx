@@ -6,10 +6,17 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { describeAccountIssue, describeAccountSource } from "./src/account-presentation";
+import {
+  describeAccountIssue,
+  describeActiveBadge,
+  describeMachineSegments,
+  describeMachinesRow,
+  NO_KEY_HINT,
+} from "./src/account-presentation";
 import type {
   AccountsStatePayload,
   AccountView,
+  HostView,
   serverRpcContract,
 } from "./src/shared-contract";
 
@@ -39,6 +46,10 @@ function AccountsSettingsSection() {
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  /** Every connected machine, kept across a pinned read so the list survives. */
+  const [hostRoster, setHostRoster] = useState<HostView[]>([]);
+  /** Null reads the primary machine; a host id re-reads that one instead. */
+  const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
 
   const [newLabel, setNewLabel] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
@@ -64,15 +75,27 @@ function AccountsSettingsSection() {
 
   const refetch = useCallback(async () => {
     try {
-      const next = await rpc.call("accounts_list", null);
+      const next =
+        selectedHostId === null
+          ? await rpc.call("accounts_list", null)
+          : await rpc.call("accounts_host_state", { hostId: selectedHostId });
       setState(next);
       syncAdvancedDrafts(next);
+      // A pinned read reports one machine only, so it refreshes that machine's
+      // row instead of replacing the roster the Machines line is built from.
+      const pinned = selectedHostId === null ? null : (next.hosts[0] ?? null);
+      setHostRoster((previous) => {
+        if (pinned === null) return next.hosts;
+        return previous.some((host) => host.id === pinned.id)
+          ? previous.map((host) => (host.id === pinned.id ? pinned : host))
+          : [...previous, pinned];
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load accounts");
     } finally {
       setLoading(false);
     }
-  }, [rpc, syncAdvancedDrafts]);
+  }, [rpc, selectedHostId, syncAdvancedDrafts]);
 
   useEffect(() => {
     void refetch();
@@ -106,8 +129,15 @@ function AccountsSettingsSection() {
   };
 
   const applyNextState = (next: AccountsStatePayload) => {
-    setState(next);
-    syncAdvancedDrafts(next);
+    if (selectedHostId === null) {
+      setState(next);
+      setHostRoster(next.hosts);
+      syncAdvancedDrafts(next);
+      return;
+    }
+    // Every mutation answers with the primary machine's state; re-read the
+    // pinned one so the screen keeps naming the machine the user picked.
+    void refetch();
   };
 
   const handleAdd = (e: FormEvent) => {
@@ -175,13 +205,49 @@ function AccountsSettingsSection() {
     });
   };
 
+  /** `change` walks the roster; the heading always names the machine shown. */
+  const showNextHost = () => {
+    if (hostRoster.length === 0) return;
+    const current = state?.stateHost?.id ?? null;
+    const index = hostRoster.findIndex((host) => host.id === current);
+    const nextHost = hostRoster[(index + 1) % hostRoster.length]!;
+    setSelectedHostId(nextHost.id);
+  };
+
   const accounts = state?.accounts ?? [];
   const anyIssue = accounts.some(
     (a) => a.status === "cooldown" || a.status === "exhausted" || a.status === "unauthorized",
   );
 
+  const stateHost = state?.stateHost ?? null;
+  const machineRoster = hostRoster.length > 0 ? hostRoster : (state?.hosts ?? []);
+  const multiHost = machineRoster.length > 1;
+  const machine = stateHost === null ? null : (state?.hosts.find((h) => h.id === stateHost.id) ?? null);
+  const machineLoginLabel = machine?.localAuthLabel ?? "cmd login";
+  // The active account is resolved to a label on the server, so a match here
+  // means this machine's own login is the one serving turns.
+  const activeHere =
+    machine !== null &&
+    machine.localAuthPresent &&
+    machine.activeLabel !== null &&
+    machine.activeLabel === machineLoginLabel;
+  const machinePlanLabel =
+    accounts.find((a) => a.source === "auth-file" && a.label === machineLoginLabel)?.planLabel ??
+    null;
+  const machineSegments = describeMachineSegments(machineRoster);
+  const machinesRow = describeMachinesRow(machineRoster);
+  const machinesNeedKey = machineSegments.some((segment) => segment.status === "no-key");
+  const activeBadge = describeActiveBadge(stateHost?.name ?? null, machineRoster.length);
+
   return (
     <div className="space-y-4">
+      {/* BB already titles this section "Accounts"; this line only carries the
+          scope, and which machine the per-account state below belongs to. */}
+      <p className="flex flex-wrap items-baseline gap-2 text-[11px] text-muted-foreground">
+        <span>shared by every host</span>
+        {stateHost !== null && multiHost && <span>status: {stateHost.name}</span>}
+      </p>
+
       <form
         onSubmit={handleAdd}
         className="grid gap-2 sm:grid-cols-[150px_1fr_auto]"
@@ -268,14 +334,11 @@ function AccountsSettingsSection() {
                         {account.planLabel}
                       </span>
                     )}
-                    {account.isCurrentActive && (
+                    {account.isCurrentActive && stateHost !== null && (
                       <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                        Active
+                        {activeBadge}
                       </span>
                     )}
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                      {describeAccountSource(account.source)}
-                    </span>
                     {issue && (
                       <span
                         className={`inline-block max-w-[280px] truncate rounded px-1.5 py-0.5 align-bottom text-[10px] font-medium ${issueTone(account)}`}
@@ -442,6 +505,97 @@ function AccountsSettingsSection() {
 
       {state && (
         <div className="space-y-2 border-t border-border pt-3 text-xs">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="font-medium text-foreground">
+              {stateHost === null ? "This machine" : `This machine — ${stateHost.name}`}
+            </span>
+            {multiHost && (
+              <button
+                type="button"
+                className={btnGhost}
+                disabled={busyId !== null}
+                onClick={showNextHost}
+                title="Read another machine's state"
+              >
+                change
+              </button>
+            )}
+          </div>
+
+          {stateHost === null ? (
+            <p className="text-[11px] text-muted-foreground">no host reachable</p>
+          ) : (
+            <div className="flex flex-wrap items-baseline gap-2">
+              <span className="font-medium text-foreground">cmd login</span>
+              <span className="font-mono text-[11px] text-muted-foreground">
+                ~/.commandcode/auth.json
+              </span>
+              {machinePlanLabel !== null && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+                  {machinePlanLabel}
+                </span>
+              )}
+              {machine?.localAuthLabel != null && (
+                <span className="text-[11px] text-muted-foreground">{machine.localAuthLabel}</span>
+              )}
+              <span className="text-[11px] text-muted-foreground">
+                {machine?.localAuthPresent ? "Present" : "Missing"}
+              </span>
+              {machine?.localAuthKeyPreview != null && (
+                <span className="font-mono text-[11px] text-muted-foreground">
+                  {machine.localAuthKeyPreview}
+                </span>
+              )}
+              {activeHere && (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+                  Active here
+                </span>
+              )}
+            </div>
+          )}
+
+          <label className="flex cursor-pointer items-center justify-between gap-2">
+            <span className="text-foreground">Use this machine's login</span>
+            <input
+              type="checkbox"
+              className="size-3.5 accent-foreground"
+              checked={state.includeLocalAuth}
+              disabled={busyId !== null}
+              onChange={(e) => {
+                void withBusy("include-local", async () => {
+                  applyNextState(
+                    await rpc.call("accounts_set_strategy", {
+                      strategy: state.strategy,
+                      includeLocalAuth: e.target.checked,
+                    }),
+                  );
+                });
+              }}
+            />
+          </label>
+
+          {machinesRow !== null && (
+            <p className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground">
+              <span className="font-medium text-foreground">Machines</span>
+              {machineSegments.map((segment, index) => (
+                <span key={segment.name} className="flex items-baseline gap-1.5">
+                  {index > 0 && <span aria-hidden="true">·</span>}
+                  <span className={segment.primary ? "text-foreground" : "text-muted-foreground"}>
+                    <span className={segment.primary ? "font-medium" : undefined}>
+                      {segment.name}
+                    </span>{" "}
+                    {segment.detail}
+                  </span>
+                </span>
+              ))}
+              {machinesNeedKey && <span>— {NO_KEY_HINT}</span>}
+            </p>
+          )}
+        </div>
+      )}
+
+      {state && (
+        <div className="space-y-2 border-t border-border pt-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-medium text-foreground">Vision model</span>
             <select
@@ -572,28 +726,6 @@ function AccountsSettingsSection() {
                   <option value="round-robin">Round-robin (rotate)</option>
                 </select>
               </div>
-
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span className="text-foreground">
-                  Also use the host's <code>cmd login</code> account
-                </span>
-                <input
-                  type="checkbox"
-                  className="size-3.5 accent-foreground"
-                  checked={state.includeLocalAuth}
-                  disabled={busyId !== null}
-                  onChange={(e) => {
-                    void withBusy("include-local", async () => {
-                      applyNextState(
-                        await rpc.call("accounts_set_strategy", {
-                          strategy: state.strategy,
-                          includeLocalAuth: e.target.checked,
-                        }),
-                      );
-                    });
-                  }}
-                />
-              </label>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-foreground">Gateway URL</span>

@@ -70,6 +70,30 @@ export const accountViewSchema = z.object({
 
 export type AccountView = z.infer<typeof accountViewSchema>;
 
+/**
+ * One machine as the account pool sees it. The account list itself is shared,
+ * but the active account, the cooldowns and the `cmd login` file are this
+ * host's own state, so each one is reported separately.
+ */
+export const hostViewSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  reachable: z.boolean(),
+  isPrimary: z.boolean(),
+  activeFingerprint: z.string().nullable(),
+  activeLabel: z.string().nullable(),
+  localAuthPresent: z.boolean(),
+  localAuthLabel: z.string().nullable(),
+  localAuthKeyPreview: z.string().nullable(),
+  /** Shared-list keys that would serve a turn on this machine. */
+  readyCount: z.number().int().nonnegative(),
+  /** Shared-list keys cooling down on this machine. */
+  cooldownCount: z.number().int().nonnegative(),
+  updatedAt: z.number().nullable(),
+});
+
+export type HostView = z.infer<typeof hostViewSchema>;
+
 export const accountsStatePayloadSchema = z.object({
   accounts: z.array(accountViewSchema),
   strategy: accountStrategySchema,
@@ -81,6 +105,10 @@ export const accountsStatePayloadSchema = z.object({
   maxTurns: z.number().int().positive(),
   hostConnected: z.boolean(),
   runtimeUpdatedAt: z.number().nullable(),
+  /** Every connected host, in the order bb lists them. */
+  hosts: z.array(hostViewSchema),
+  /** Where `accounts[].status` came from; null when no host answered. */
+  stateHost: z.object({ id: z.string(), name: z.string() }).nullable(),
 });
 
 export type AccountsStatePayload = z.infer<typeof accountsStatePayloadSchema>;
@@ -203,6 +231,12 @@ export const serverRpcContract = defineRpcContract({
   accounts_reset_cooldowns: {
     input: z.object({
       fingerprint: z.string().optional(),
+    }),
+    output: accountsStatePayloadSchema,
+  },
+  accounts_host_state: {
+    input: z.object({
+      hostId: z.string().trim().min(1),
     }),
     output: accountsStatePayloadSchema,
   },

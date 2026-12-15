@@ -34,9 +34,11 @@ What lives at the environment level:
 - Keys put in that environment's env. They are appended after the account list, so the shared list always wins a tie.
 - Env overrides such as `COMMANDCODE_ACCOUNT_STRATEGY` or `COMMANDCODE_INCLUDE_LOCAL_AUTH` for an environment that should not follow the host settings.
 
-The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the same information: the plan badge, `Active`, the source, and the issue with its reason and remaining time.
+The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the plan badge, `Active`, and the issue with its reason and remaining time.
 
-A different host has its own login and its own plugin data: `~/.commandcode/auth.json`, the settings account list, and `account-state.json` do not travel between machines, so each host needs its own keys.
+Settings keeps the two scopes apart. `Accounts` is the shared list, marked `shared by every host`; with more than one machine connected a `status: <machine>` note names where the cooldown state came from and the `Active` badge reads `Active on <machine>`. `This machine — <machine>` shows that machine's `cmd login` file (`~/.commandcode/auth.json`), its account and plan, `Active here` when that login is the account serving turns, the `Use this machine's login` toggle, and a `Machines` line where every host is marked `✓ shared`, `✓ cmd login`, `✕ no key`, or `offline`. `change` re-reads another machine's state without touching the shared list.
+
+A different host has its own login and its own plugin data: `~/.commandcode/auth.json`, the settings account list, and `account-state.json` do not travel between machines, so each host needs its own keys. `cmd login` is per machine; a key that should be usable from every machine belongs in the shared list.
 
 ## Screenshots
 

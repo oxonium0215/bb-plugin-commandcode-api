@@ -22,7 +22,11 @@ Host wide: the account list, its order, the selection strategy, the `cmd login` 
 
 Per environment: keys put in that environment's env (appended after the account list) and env overrides such as `COMMANDCODE_ACCOUNT_STRATEGY` or `COMMANDCODE_INCLUDE_LOCAL_AUTH`. A different host has its own login, its own account list, and its own `account-state.json`.
 
-The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the plan badge, `Active`, the source, and any issue with its reason and remaining time.
+The provider status line reports which account would serve the next turn, where its key came from (`settings`, `this environment`, or `cmd login`), how much of the pool is ready, and how long the soonest cooldown still runs. Each row of the account list carries the plan badge, `Active`, and any issue with its reason and remaining time.
+
+Settings keeps the two scopes apart. `Accounts` is the shared list, marked `shared by every host`; with more than one machine connected, `status: <machine>` names where the cooldown state came from and `Active` reads `Active on <machine>`. `This machine — <machine>` shows that machine's `cmd login`, `Active here` when that login serves turns, the `Use this machine's login` toggle, and a `Machines` line marking each host `✓ shared`, `✓ cmd login`, `✕ no key`, or `offline`.
+
+`cmd login` is per machine: a key that should serve every machine belongs in the shared list.
 
 ## Configuration
 
@@ -35,4 +39,4 @@ COMMANDCODE_API_KEY=your_key
 COMMANDCODE_API_KEYS=key1,key2
 ```
 
-The Advanced section controls account selection (`Failover (top ready account)` or `Round-robin (rotate)`), whether the host's `cmd login` account is used, a custom gateway URL, HTTP/1.1 keep-alive enforcement, and maximum steps per turn.
+The `This machine` block holds the `cmd login` toggle and the `Machines` line. The Advanced section controls account selection (`Failover (top ready account)` or `Round-robin (rotate)`), a custom gateway URL, HTTP/1.1 keep-alive enforcement, and maximum steps per turn.

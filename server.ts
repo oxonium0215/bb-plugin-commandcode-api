@@ -31,6 +31,7 @@ import {
   serverRpcContract,
   type AccountView,
   type AccountsStatePayload,
+  type HostView,
 } from "./src/shared-contract.js";
 
 export { serverRpcContract };
@@ -86,6 +87,21 @@ interface HostStatusSnapshot {
 
 const ACCOUNTS_CHANGED = "accounts-changed";
 const CONFIG_KV_KEY = "config";
+
+/**
+ * One `get_host_status` answer together with the machine it came from. Hosts
+ * that did not answer keep their place in the list so the settings screen can
+ * still name them.
+ */
+interface HostRun {
+  id: string;
+  name: string;
+  reachable: boolean;
+  snapshot: HostStatusSnapshot;
+}
+
+/** Per host, not per pool: three machines answer in parallel. */
+const HOST_STATUS_TIMEOUT_MS = 3_000;
 
 class ServerAccountStore {
   private readonly filePath: string | null;
@@ -223,6 +239,54 @@ function statusFromEntry(
   return "cooldown";
 }
 
+/**
+ * What one machine reports about itself, with its active account already
+ * resolved to a label: the settings screen must not have to guess which pool
+ * entry a fingerprint belongs to.
+ */
+function toHostView(
+  run: HostRun,
+  primaryId: string | null,
+  accounts: ReadonlyArray<AccountView>,
+  now: number,
+): HostView {
+  const snapshot = run.snapshot;
+  const activeFingerprint = run.reachable ? (snapshot.activeFingerprint ?? null) : null;
+  const activeLabel =
+    activeFingerprint === null
+      ? null
+      : (accounts.find((account) => account.fingerprint === activeFingerprint)?.label ?? null);
+
+  let readyCount = 0;
+  let cooldownCount = 0;
+  if (run.reachable) {
+    for (const account of accounts) {
+      if (!account.enabled) continue;
+      // A `cmd login` account belongs to the machine that has the file; it is
+      // reported through `localAuthPresent`, not counted as pool coverage.
+      if (account.source === "auth-file") continue;
+      const status = statusFromEntry(account.enabled, snapshot.entries[account.fingerprint], now);
+      if (status === "ready") readyCount += 1;
+      else if (status === "cooldown" || status === "exhausted") cooldownCount += 1;
+    }
+  }
+
+  return {
+    id: run.id,
+    name: run.name,
+    reachable: run.reachable,
+    isPrimary: primaryId === run.id,
+    activeFingerprint,
+    activeLabel,
+    localAuthPresent: run.reachable && snapshot.localAuth?.present === true,
+    localAuthLabel: run.reachable ? (snapshot.localAuth?.label ?? null) : null,
+    localAuthKeyPreview: run.reachable ? (snapshot.localAuth?.keyPreview ?? null) : null,
+    readyCount,
+    cooldownCount,
+    updatedAt: run.reachable ? snapshot.updatedAt : null,
+  };
+}
+
 function defaultConfig(): StoredPluginConfig {
   return {
     strategy: "failover",
@@ -232,6 +296,81 @@ function defaultConfig(): StoredPluginConfig {
     http1: true,
     maxTurns: DEFAULT_MAX_TURNS,
   };
+}
+
+/**
+ * One machine as bb lists it. `connected` mirrors the same status/lifecycle
+ * pair the provider bridges run under.
+ */
+interface HostEntry {
+  id: string;
+  name: string;
+  connected: boolean;
+}
+
+interface HostStatusCallArgs {
+  includeLocalAuth: boolean;
+  baseURL: string;
+  refreshPlans: boolean;
+}
+
+/** What a host that did not answer contributes: nothing of its own. */
+function unreachableSnapshot(): HostStatusSnapshot {
+  return {
+    hostConnected: false,
+    localAuth: null,
+    activeFingerprint: null,
+    updatedAt: null,
+    entries: {},
+    plans: {},
+  };
+}
+
+/**
+ * Every connected host answers in parallel, so three machines cost one timeout
+ * instead of three. Plan detection is a network round trip, so only the host
+ * whose state the payload reports on (the first one that answers) is asked to
+ * refresh it.
+ *
+ * Exported for the host-view tests: this fan-out is where "which machine
+ * answered, and whose state is reported" is decided.
+ */
+export async function fetchHostSnapshots(
+  deps: {
+    listHosts(): Promise<HostEntry[]>;
+    status(hostId: string, args: HostStatusCallArgs): Promise<HostStatusSnapshot>;
+  },
+  args: { includeLocalAuth: boolean; baseURL: string; refreshPlans?: boolean },
+): Promise<HostRun[]> {
+  const refreshPlans = args.refreshPlans === true;
+  const hosts = (await deps.listHosts()).filter((host) => host.connected);
+  if (hosts.length === 0) return [];
+
+  const callArgs = (refresh: boolean) => ({
+    includeLocalAuth: args.includeLocalAuth,
+    baseURL: args.baseURL,
+    refreshPlans: refresh,
+  });
+
+  const settled = await Promise.allSettled(
+    hosts.map((host) => deps.status(host.id, callArgs(false))),
+  );
+
+  const runs: HostRun[] = hosts.map((host, index) => {
+    const outcome = settled[index];
+    return outcome !== undefined && outcome.status === "fulfilled"
+      ? { id: host.id, name: host.name, reachable: true, snapshot: outcome.value }
+      : { id: host.id, name: host.name, reachable: false, snapshot: unreachableSnapshot() };
+  });
+
+  const primary = runs.find((run) => run.reachable) ?? null;
+  // Only one host pays for the network round trip, and it is the one the
+  // payload will report on, so the flag has to wait until the answers are in.
+  if (refreshPlans && primary !== null) {
+    const refreshed = await deps.status(primary.id, callArgs(true)).catch(() => null);
+    if (refreshed !== null) primary.snapshot = refreshed;
+  }
+  return runs;
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -299,42 +438,25 @@ export default async function plugin(bb: BbPluginApi) {
   const serverPlanCache = new Map<string, DetectedAccountPlan>();
   const hostClient = bb.hosts.experimental_client({ contract: hostRpcContract });
 
-  async function listConnectedHostIds(): Promise<string[]> {
+  async function listHosts(): Promise<HostEntry[]> {
     try {
       const hosts = await bb.sdk.hosts.list();
-      return hosts
-        .filter((h) => h.status === "connected" && h.lifecycle.phase === "active")
-        .map((h) => h.id);
+      return hosts.map((host) => ({
+        id: host.id,
+        name: host.name && host.name.trim().length > 0 ? host.name : host.id,
+        connected: host.status === "connected" && host.lifecycle.phase === "active",
+      }));
     } catch {
       return [];
     }
   }
 
-  async function fetchHostSnapshot(
-    includeLocalAuth: boolean,
-    baseURL: string,
-    refreshPlans = false,
-  ): Promise<HostStatusSnapshot> {
-    const hostIds = await listConnectedHostIds();
-    for (const hostId of hostIds) {
-      try {
-        const res = await hostClient.call(
-          "get_host_status",
-          { includeLocalAuth, baseURL, refreshPlans },
-          { hostId, timeoutMs: 7_000 },
-        );
-        return {
-          hostConnected: true,
-          localAuth: res.localAuth,
-          activeFingerprint: res.activeFingerprint,
-          updatedAt: res.updatedAt,
-          entries: res.entries,
-          plans: res.plans,
-        };
-      } catch {
-        // Try next connected host if one fails transiently.
-      }
-    }
+  async function listConnectedHostIds(): Promise<string[]> {
+    return (await listHosts()).filter((host) => host.connected).map((host) => host.id);
+  }
+
+  /** The server's own state, used when no host answers at all. */
+  function serverFallbackSnapshot(): HostStatusSnapshot {
     return {
       hostConnected: false,
       localAuth: null,
@@ -342,6 +464,47 @@ export default async function plugin(bb: BbPluginApi) {
       updatedAt: null,
       entries: Object.fromEntries(serverFallbackRuntime.entries()),
       plans: Object.fromEntries(serverPlanCache.entries()),
+    };
+  }
+
+  async function callHostStatus(
+    hostId: string,
+    args: HostStatusCallArgs,
+  ): Promise<HostStatusSnapshot> {
+    const res = await hostClient.call("get_host_status", args, {
+      hostId,
+      timeoutMs: HOST_STATUS_TIMEOUT_MS,
+    });
+    return {
+      hostConnected: true,
+      localAuth: res.localAuth,
+      activeFingerprint: res.activeFingerprint,
+      updatedAt: res.updatedAt,
+      entries: res.entries,
+      plans: res.plans,
+    };
+  }
+
+  /** One host only, for `accounts_host_state`. Null when bb no longer lists it. */
+  async function fetchHostSnapshotFor(
+    hostId: string,
+    includeLocalAuth: boolean,
+    baseURL: string,
+    refreshPlans = false,
+  ): Promise<HostRun | null> {
+    const host = (await listHosts()).find((entry) => entry.id === hostId);
+    if (host === undefined) return null;
+    if (!host.connected) {
+      return { id: host.id, name: host.name, reachable: false, snapshot: unreachableSnapshot() };
+    }
+    const snapshot = await callHostStatus(host.id, { includeLocalAuth, baseURL, refreshPlans }).catch(
+      () => null,
+    );
+    return {
+      id: host.id,
+      name: host.name,
+      reachable: snapshot !== null,
+      snapshot: snapshot ?? unreachableSnapshot(),
     };
   }
 
@@ -375,12 +538,35 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
-  async function buildAccountsPayload(opts?: { refreshPlans?: boolean }): Promise<AccountsStatePayload> {
-    const hostSnap = await fetchHostSnapshot(
-      config.includeLocalAuth,
-      config.baseURL,
-      opts?.refreshPlans,
-    );
+  async function buildAccountsPayload(opts?: {
+    refreshPlans?: boolean;
+    /** Report on this host only, instead of every connected one. */
+    hostId?: string;
+  }): Promise<AccountsStatePayload> {
+    const onlyHostId = opts?.hostId;
+    const runs: HostRun[] =
+      onlyHostId === undefined
+        ? await fetchHostSnapshots(
+            { listHosts, status: callHostStatus },
+            {
+              includeLocalAuth: config.includeLocalAuth,
+              baseURL: config.baseURL,
+              refreshPlans: opts?.refreshPlans,
+            },
+          )
+        : [
+            await fetchHostSnapshotFor(
+              onlyHostId,
+              config.includeLocalAuth,
+              config.baseURL,
+              opts?.refreshPlans,
+            ),
+          ].filter((run): run is HostRun => run !== null);
+    // Every machine answers for itself, so the account list reports the state
+    // of the first one that answered; with nobody reachable it falls back to
+    // the server's own bookkeeping, as it always has.
+    const primary = runs.find((run) => run.reachable) ?? null;
+    const hostSnap = primary?.snapshot ?? serverFallbackSnapshot();
     const now = Date.now();
 
     const serverKeysToCheck: Array<{ fingerprint: string; apiKey: string }> = [];
@@ -507,6 +693,8 @@ export default async function plugin(bb: BbPluginApi) {
       maxTurns: config.maxTurns,
       hostConnected: hostSnap.hostConnected,
       runtimeUpdatedAt: hostSnap.updatedAt,
+      hosts: runs.map((run) => toHostView(run, primary?.id ?? null, accounts, now)),
+      stateHost: primary === null ? null : { id: primary.id, name: primary.name },
     };
   }
 
@@ -621,6 +809,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(serverRpcContract, {
     accounts_list: async () => buildAccountsPayload(),
+    accounts_host_state: async (input) => {
+      const hosts = await listHosts();
+      if (!hosts.some((host) => host.id === input.hostId)) {
+        throw new Error(`Unknown host: ${input.hostId}`);
+      }
+      return buildAccountsPayload({ hostId: input.hostId });
+    },
     accounts_add: async (input) => {
       accountStore.add(input);
       bb.realtime.publish(ACCOUNTS_CHANGED, {});

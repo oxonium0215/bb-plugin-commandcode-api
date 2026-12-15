@@ -170,6 +170,78 @@ export function describePoolStatus(args: {
   return `Ready (${parts.join(" · ")})`;
 }
 
+/**
+ * A machine as the settings screen lists it. Only the fields the wording needs,
+ * so a payload `HostView` can be passed straight in.
+ */
+export interface HostViewLike {
+  name: string;
+  reachable: boolean;
+  isPrimary: boolean;
+  readyCount: number;
+  localAuthPresent: boolean;
+}
+
+export type MachineStatus = "ready" | "no-key" | "offline";
+
+export interface MachineSegment {
+  name: string;
+  /** `✓ shared + cmd login`, `✕ no key` or `offline`. */
+  detail: string;
+  status: MachineStatus;
+  /** The machine whose state the account list reports on. */
+  primary: boolean;
+}
+
+/** The one follow-up a machine with no key at all needs. */
+export const NO_KEY_HINT = "run cmd login there, or add it to the shared list";
+
+/**
+ * One segment per machine, saying what it can serve with: `shared` when the
+ * shared account list holds a key that is not cooling down there, `cmd login`
+ * when that machine's own `~/.commandcode/auth.json` exists.
+ */
+export function describeMachineSegments(hosts: ReadonlyArray<HostViewLike>): MachineSegment[] {
+  return hosts.map((host) => {
+    if (!host.reachable) {
+      return { name: host.name, detail: "offline", status: "offline", primary: host.isPrimary };
+    }
+    const sources: string[] = [];
+    if (host.readyCount > 0) sources.push("shared");
+    if (host.localAuthPresent) sources.push("cmd login");
+    if (sources.length === 0) {
+      return { name: host.name, detail: "✕ no key", status: "no-key", primary: host.isPrimary };
+    }
+    return {
+      name: host.name,
+      detail: `✓ ${sources.join(" + ")}`,
+      status: "ready",
+      primary: host.isPrimary,
+    };
+  });
+}
+
+/**
+ * The whole Machines line, e.g.
+ * `DESKTOP ✓ shared + cmd login · LAPTOP ✓ cmd login · WSL ✕ no key`.
+ * Null when there is nothing to compare: one machine is not a list.
+ */
+export function describeMachinesRow(hosts: ReadonlyArray<HostViewLike>): string | null {
+  if (hosts.length <= 1) return null;
+  const segments = describeMachineSegments(hosts);
+  const line = segments.map((segment) => `${segment.name} ${segment.detail}`).join(" · ");
+  return segments.some((segment) => segment.status === "no-key") ? `${line} — ${NO_KEY_HINT}` : line;
+}
+
+/**
+ * The `Active` badge names the machine only when there is more than one: with
+ * a single machine, "active" already says where.
+ */
+export function describeActiveBadge(hostName: string | null, hostCount: number): string {
+  if (hostName === null || hostCount <= 1) return "Active";
+  return `Active on ${hostName}`;
+}
+
 function soonestCooldown(
   accounts: ReadonlyArray<{ cooldownUntil: number | null }>,
   nowMs: number,

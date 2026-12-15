@@ -1,0 +1,473 @@
+import {
+  createFakePluginHost,
+  makeHostResponse,
+  type FakePluginHost,
+  type ExperimentalFakeHostRpcCall,
+} from "@get-bb/plugin-sdk/testing";
+import { afterEach, describe, expect, it } from "vitest";
+import plugin, { fetchHostSnapshots } from "../server.js";
+import {
+  describeActiveBadge,
+  describeMachineSegments,
+  describeMachinesRow,
+} from "../src/account-presentation.js";
+import { fingerprintKey } from "../src/account-state.js";
+import { accountsStatePayloadSchema, type AccountsStatePayload } from "../src/shared-contract.js";
+
+const NOW = 1_800_000_000_000;
+const MAIN_KEY = "user_main_key_1111";
+const MAIN_FP = fingerprintKey(MAIN_KEY);
+const LOCAL_KEY = "user_local_key_9999";
+const LOCAL_FP = fingerprintKey(LOCAL_KEY);
+
+type RuntimeEntry = {
+  fingerprint: string;
+  lastUsedAt?: number;
+  lastSuccessAt?: number;
+  cooldownUntil?: number;
+  cooldownReason?: string;
+  errorCategory?: string;
+  consecutiveFailures: number;
+  switchAwayCount: number;
+  successCount: number;
+};
+
+/** The `get_host_status` answer one host would send through its bridge. */
+type HostStatusResponse = {
+  localAuth: {
+    present: boolean;
+    label: string | null;
+    keyPreview: string | null;
+    fingerprint: string | null;
+  };
+  activeFingerprint: string | null;
+  updatedAt: number;
+  entries: Record<string, RuntimeEntry>;
+  plans: Record<string, never>;
+};
+
+function hostStatus(overrides: Partial<HostStatusResponse> = {}): HostStatusResponse {
+  return {
+    localAuth: { present: false, label: null, keyPreview: null, fingerprint: null },
+    activeFingerprint: null,
+    updatedAt: NOW,
+    entries: {},
+    plans: {},
+    ...overrides,
+  };
+}
+
+function localLogin(): HostStatusResponse["localAuth"] {
+  return {
+    present: true,
+    label: "yugo",
+    keyPreview: "user_l...9999",
+    fingerprint: LOCAL_FP,
+  };
+}
+
+function entry(overrides: Partial<RuntimeEntry> = {}): RuntimeEntry {
+  return {
+    fingerprint: MAIN_FP,
+    consecutiveFailures: 0,
+    switchAwayCount: 0,
+    successCount: 1,
+    ...overrides,
+  };
+}
+
+function machine(id: string, name: string, connected = true) {
+  return makeHostResponse({
+    id,
+    name,
+    status: connected ? "connected" : "disconnected",
+    lifecycle: {
+      phase: connected ? "active" : "destroyed",
+      suspendedAt: null,
+      message: null,
+      pendingLog: "",
+      teardown: null,
+    },
+  });
+}
+
+interface Rig {
+  host: FakePluginHost;
+  /** Every `get_host_status` call the server made, in order. */
+  calls: ExperimentalFakeHostRpcCall[];
+}
+
+async function createRig(options: {
+  hosts: ReturnType<typeof machine>[];
+  status: Record<string, HostStatusResponse | Error>;
+}): Promise<Rig> {
+  const calls: ExperimentalFakeHostRpcCall[] = [];
+  const host = createFakePluginHost({
+    pluginId: "commandcode-api",
+    sdk: { hosts: { list: async () => options.hosts } },
+    experimental_callHostRpc: async (call) => {
+      calls.push(call);
+      const answer = options.status[call.hostId];
+      if (answer === undefined) throw new Error(`no stub for host ${call.hostId}`);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  });
+  rigs.push(host);
+  await plugin(host.bb);
+  return { host, calls };
+}
+
+const rigs: FakePluginHost[] = [];
+
+afterEach(async () => {
+  while (rigs.length > 0) {
+    await rigs.pop()!.harness.lifecycle.dispose();
+  }
+});
+
+describe("accounts payload across hosts", () => {
+  it("names every connected host and keeps the shared list parseable", async () => {
+    const { host } = await createRig({
+      hosts: [
+        machine("h-desktop", "DESKTOP-36NR4UT"),
+        machine("h-laptop", "LAPTOP-CUF47NVS"),
+        machine("h-wsl", "WSL-Ubuntu"),
+      ],
+      status: {
+        "h-desktop": hostStatus({
+          localAuth: localLogin(),
+          activeFingerprint: MAIN_FP,
+          entries: { [MAIN_FP]: entry({ lastUsedAt: NOW }) },
+        }),
+        "h-laptop": hostStatus({
+          activeFingerprint: MAIN_FP,
+          entries: {
+            [MAIN_FP]: entry({
+              cooldownUntil: Date.now() + 60_000,
+              cooldownReason: "rate-limit",
+              errorCategory: "rate-limit",
+              consecutiveFailures: 1,
+              successCount: 0,
+            }),
+          },
+        }),
+        "h-wsl": new Error("host worker is not running"),
+      },
+    });
+
+    // The list is shared, so one key added once serves every machine.
+    await host.harness.callRpc("accounts_add", { label: "Main", apiKey: MAIN_KEY });
+    const payload = await host.harness.callRpc("accounts_list", null);
+
+    const parsed = accountsStatePayloadSchema.safeParse(payload);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const state = parsed.data;
+
+    expect(state.stateHost).toEqual({ id: "h-desktop", name: "DESKTOP-36NR4UT" });
+    expect(state.hostConnected).toBe(true);
+    expect(state.hosts.map((view) => [view.name, view.reachable, view.isPrimary])).toEqual([
+      ["DESKTOP-36NR4UT", true, true],
+      ["LAPTOP-CUF47NVS", true, false],
+      ["WSL-Ubuntu", false, false],
+    ]);
+
+    const [desktop, laptop, wsl] = state.hosts;
+    expect(desktop).toMatchObject({
+      localAuthPresent: true,
+      localAuthLabel: "yugo",
+      localAuthKeyPreview: "user_l...9999",
+      activeFingerprint: MAIN_FP,
+      activeLabel: "Main",
+      readyCount: 1,
+      cooldownCount: 0,
+      updatedAt: NOW,
+    });
+    expect(laptop).toMatchObject({
+      localAuthPresent: false,
+      activeLabel: "Main",
+      readyCount: 0,
+      cooldownCount: 1,
+    });
+    expect(wsl).toMatchObject({
+      activeFingerprint: null,
+      activeLabel: null,
+      localAuthPresent: false,
+      readyCount: 0,
+      cooldownCount: 0,
+      updatedAt: null,
+    });
+
+    // The account rows still report the primary host's state, as before: the
+    // shared key, plus that machine's own `cmd login` entry.
+    expect(state.accounts.map((account) => [account.label, account.status])).toEqual([
+      ["Main", "ready"],
+      ["yugo", "ready"],
+    ]);
+    expect(state.accounts[0]!.isCurrentActive).toBe(true);
+  });
+
+  it("keeps an unreachable host in the list and reports the first host that answered", async () => {
+    const { host } = await createRig({
+      hosts: [machine("h-wsl", "WSL-Ubuntu"), machine("h-desktop", "DESKTOP-36NR4UT")],
+      status: {
+        "h-wsl": new Error("timed out"),
+        "h-desktop": hostStatus({ localAuth: localLogin() }),
+      },
+    });
+
+    const payload = (await host.harness.callRpc("accounts_list", null)) as AccountsStatePayload;
+    expect(payload.hosts.map((view) => view.name)).toEqual(["WSL-Ubuntu", "DESKTOP-36NR4UT"]);
+    expect(payload.hosts[0]).toMatchObject({ reachable: false, isPrimary: false });
+    expect(payload.hosts[1]).toMatchObject({ reachable: true, isPrimary: true });
+    expect(payload.stateHost).toEqual({ id: "h-desktop", name: "DESKTOP-36NR4UT" });
+  });
+
+  it("falls back to the server's own state when no host answers", async () => {
+    const { host } = await createRig({
+      hosts: [machine("h-desktop", "DESKTOP-36NR4UT")],
+      status: { "h-desktop": new Error("host worker is not running") },
+    });
+    await host.harness.callRpc("accounts_add", { label: "Main", apiKey: MAIN_KEY });
+
+    const payload = (await host.harness.callRpc("accounts_list", null)) as AccountsStatePayload;
+    expect(payload.stateHost).toBeNull();
+    expect(payload.hostConnected).toBe(false);
+    expect(payload.runtimeUpdatedAt).toBeNull();
+    expect(payload.hosts).toHaveLength(1);
+    expect(payload.hosts[0]).toMatchObject({
+      name: "DESKTOP-36NR4UT",
+      reachable: false,
+      isPrimary: false,
+      readyCount: 0,
+      localAuthPresent: false,
+    });
+    // The shared list still renders; nothing is cooling down in the server's
+    // own bookkeeping, and no machine claims the key as active.
+    expect(payload.accounts.map((account) => [account.label, account.status])).toEqual([
+      ["Main", "ready"],
+    ]);
+    expect(payload.accounts[0]!.isCurrentActive).toBe(false);
+  });
+});
+
+describe("fetchHostSnapshots", () => {
+  it("asks only the primary host to refresh plans", async () => {
+    const calls: Array<{ hostId: string; refreshPlans: boolean }> = [];
+    const runs = await fetchHostSnapshots(
+      {
+        listHosts: async () => [
+          { id: "h-desktop", name: "DESKTOP-36NR4UT", connected: true },
+          { id: "h-laptop", name: "LAPTOP-CUF47NVS", connected: true },
+          { id: "h-wsl", name: "WSL-Ubuntu", connected: false },
+        ],
+        status: async (hostId, args) => {
+          calls.push({ hostId, refreshPlans: args.refreshPlans });
+          return {
+            hostConnected: true,
+            localAuth: null,
+            activeFingerprint: null,
+            updatedAt: NOW,
+            entries: {},
+            plans: {},
+          };
+        },
+      },
+      { includeLocalAuth: true, baseURL: "https://api.commandcode.ai", refreshPlans: true },
+    );
+
+    // A disconnected host is not asked at all, and only the host the payload
+    // reports on pays for the network round trip.
+    expect(calls).toEqual([
+      { hostId: "h-desktop", refreshPlans: false },
+      { hostId: "h-laptop", refreshPlans: false },
+      { hostId: "h-desktop", refreshPlans: true },
+    ]);
+    expect(runs.map((run) => [run.id, run.reachable])).toEqual([
+      ["h-desktop", true],
+      ["h-laptop", true],
+    ]);
+  });
+
+  it("moves the plan refresh to the first host that answers", async () => {
+    const calls: Array<{ hostId: string; refreshPlans: boolean }> = [];
+    const runs = await fetchHostSnapshots(
+      {
+        listHosts: async () => [
+          { id: "h-desktop", name: "DESKTOP-36NR4UT", connected: true },
+          { id: "h-laptop", name: "LAPTOP-CUF47NVS", connected: true },
+        ],
+        status: async (hostId, args) => {
+          calls.push({ hostId, refreshPlans: args.refreshPlans });
+          if (hostId === "h-desktop") throw new Error("timed out");
+          return {
+            hostConnected: true,
+            localAuth: null,
+            activeFingerprint: null,
+            updatedAt: NOW,
+            entries: {},
+            plans: {},
+          };
+        },
+      },
+      { includeLocalAuth: false, baseURL: "https://api.commandcode.ai", refreshPlans: true },
+    );
+
+    expect(calls).toEqual([
+      { hostId: "h-desktop", refreshPlans: false },
+      { hostId: "h-laptop", refreshPlans: false },
+      { hostId: "h-laptop", refreshPlans: true },
+    ]);
+    expect(runs.map((run) => [run.id, run.reachable])).toEqual([
+      ["h-desktop", false],
+      ["h-laptop", true],
+    ]);
+  });
+
+  it("asks no host to refresh plans unless the caller does", async () => {
+    const calls: Array<{ hostId: string; refreshPlans: boolean }> = [];
+    await fetchHostSnapshots(
+      {
+        listHosts: async () => [{ id: "h-desktop", name: "DESKTOP-36NR4UT", connected: true }],
+        status: async (hostId, args) => {
+          calls.push({ hostId, refreshPlans: args.refreshPlans });
+          return {
+            hostConnected: true,
+            localAuth: null,
+            activeFingerprint: null,
+            updatedAt: NOW,
+            entries: {},
+            plans: {},
+          };
+        },
+      },
+      { includeLocalAuth: true, baseURL: "https://api.commandcode.ai" },
+    );
+    expect(calls).toEqual([{ hostId: "h-desktop", refreshPlans: false }]);
+  });
+});
+
+describe("accounts_host_state", () => {
+  it("re-reads one host and keeps the shared list", async () => {
+    const { host, calls } = await createRig({
+      hosts: [machine("h-desktop", "DESKTOP-36NR4UT"), machine("h-laptop", "LAPTOP-CUF47NVS")],
+      status: {
+        "h-desktop": hostStatus({ localAuth: localLogin(), activeFingerprint: LOCAL_FP }),
+        "h-laptop": hostStatus({ activeFingerprint: MAIN_FP }),
+      },
+    });
+    await host.harness.callRpc("accounts_add", { label: "Main", apiKey: MAIN_KEY });
+    calls.length = 0;
+
+    const payload = (await host.harness.callRpc("accounts_host_state", {
+      hostId: "h-laptop",
+    })) as AccountsStatePayload;
+
+    expect(payload.stateHost).toEqual({ id: "h-laptop", name: "LAPTOP-CUF47NVS" });
+    expect(payload.hosts.map((view) => [view.id, view.isPrimary, view.activeLabel])).toEqual([
+      ["h-laptop", true, "Main"],
+    ]);
+    // Only the picked machine is asked, and the shared list is unchanged.
+    expect(calls.map((call) => call.hostId)).toEqual(["h-laptop"]);
+    expect(payload.accounts.map((account) => [account.label, account.isCurrentActive])).toEqual([
+      ["Main", true],
+    ]);
+    expect(accountsStatePayloadSchema.safeParse(payload).success).toBe(true);
+  });
+
+  it("treats a disconnected host as unreachable instead of failing", async () => {
+    const { host } = await createRig({
+      hosts: [machine("h-wsl", "WSL-Ubuntu", false)],
+      status: {},
+    });
+
+    const payload = (await host.harness.callRpc("accounts_host_state", {
+      hostId: "h-wsl",
+    })) as AccountsStatePayload;
+    expect(payload.stateHost).toBeNull();
+    expect(payload.hostConnected).toBe(false);
+    expect(payload.hosts[0]).toMatchObject({ id: "h-wsl", reachable: false, isPrimary: false });
+  });
+
+  it("rejects a host id bb does not list", async () => {
+    const { host } = await createRig({
+      hosts: [machine("h-desktop", "DESKTOP-36NR4UT")],
+      status: { "h-desktop": hostStatus() },
+    });
+
+    await expect(
+      host.harness.callRpc("accounts_host_state", { hostId: "h-unknown" }),
+    ).rejects.toThrow(/Unknown host/);
+  });
+});
+
+function hostView(overrides: {
+  name: string;
+  reachable?: boolean;
+  isPrimary?: boolean;
+  readyCount?: number;
+  localAuthPresent?: boolean;
+}) {
+  return {
+    name: overrides.name,
+    reachable: overrides.reachable ?? true,
+    isPrimary: overrides.isPrimary ?? false,
+    readyCount: overrides.readyCount ?? 0,
+    localAuthPresent: overrides.localAuthPresent ?? false,
+  };
+}
+
+describe("describeMachinesRow", () => {
+  it("says nothing when there is one machine or none", () => {
+    expect(describeMachinesRow([])).toBeNull();
+    expect(
+      describeMachinesRow([hostView({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1 })]),
+    ).toBeNull();
+  });
+
+  it("names what each machine can serve with", () => {
+    expect(
+      describeMachinesRow([
+        hostView({
+          name: "DESKTOP-36NR4UT",
+          isPrimary: true,
+          readyCount: 2,
+          localAuthPresent: true,
+        }),
+        hostView({ name: "LAPTOP-CUF47NVS", localAuthPresent: true }),
+        hostView({ name: "WSL-Ubuntu" }),
+      ]),
+    ).toBe(
+      "DESKTOP-36NR4UT ✓ shared + cmd login · LAPTOP-CUF47NVS ✓ cmd login · WSL-Ubuntu ✕ no key — run cmd login there, or add it to the shared list",
+    );
+  });
+
+  it("keeps the hint to one line and calls a silent machine offline", () => {
+    expect(
+      describeMachinesRow([
+        hostView({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1 }),
+        hostView({ name: "WSL-Ubuntu", reachable: false }),
+      ]),
+    ).toBe("DESKTOP-36NR4UT ✓ shared · WSL-Ubuntu offline");
+  });
+
+  it("marks the primary segment so the screen can point at it", () => {
+    const segments = describeMachineSegments([
+      hostView({ name: "DESKTOP-36NR4UT", isPrimary: true, readyCount: 1 }),
+      hostView({ name: "WSL-Ubuntu" }),
+    ]);
+    expect(segments.map((segment) => [segment.name, segment.detail, segment.status, segment.primary])).toEqual([
+      ["DESKTOP-36NR4UT", "✓ shared", "ready", true],
+      ["WSL-Ubuntu", "✕ no key", "no-key", false],
+    ]);
+  });
+});
+
+describe("describeActiveBadge", () => {
+  it("names the machine only when there is more than one", () => {
+    expect(describeActiveBadge("DESKTOP-36NR4UT", 3)).toBe("Active on DESKTOP-36NR4UT");
+    expect(describeActiveBadge("DESKTOP-36NR4UT", 1)).toBe("Active");
+    expect(describeActiveBadge(null, 3)).toBe("Active");
+  });
+});
