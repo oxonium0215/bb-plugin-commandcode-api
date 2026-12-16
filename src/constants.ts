@@ -4,13 +4,19 @@ export const PROVIDER_ID = "commandcode-api";
 export const PROVIDER_DISPLAY_NAME = "Command Code API";
 
 export const DEFAULT_BASE_URL = "https://api.commandcode.ai";
-export const CC_VERSION = "1.74.0";
+export const CC_VERSION = "1.96.3";
 export const DEFAULT_MAX_TOKENS = 64_000;
 export const DEFAULT_MAX_TURNS = 300;
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 export const STREAM_IDLE_TIMEOUT_MS = 300_000;
 
-export const GATEWAY_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const GATEWAY_EFFORTS = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
 export type GatewayEffort = (typeof GATEWAY_EFFORTS)[number];
 
 export const TEXT_ONLY_MODELS = new Set([
@@ -96,14 +102,15 @@ export const FALLBACK_MODELS: readonly FallbackModelSpec[] = [
   },
 ];
 
-export const SERVER_FALLBACK_MODELS: readonly PluginProviderFallbackModel[] = FALLBACK_MODELS.map((m) => ({
-  id: m.id,
-  displayName: m.displayName,
-  description: m.description,
-  defaultReasoningEffort: m.defaultEffort,
-  isDefault: m.isDefault,
-  supportedReasoningEfforts: m.efforts.map((effort) => ({
-    reasoningEffort: effort,
-    description: effort,
-  })),
-}));
+export const SERVER_FALLBACK_MODELS: readonly PluginProviderFallbackModel[] =
+  FALLBACK_MODELS.map((m) => ({
+    id: m.id,
+    displayName: m.displayName,
+    description: m.description,
+    defaultReasoningEffort: m.defaultEffort,
+    isDefault: m.isDefault,
+    supportedReasoningEfforts: m.efforts.map((effort) => ({
+      reasoningEffort: effort,
+      description: effort,
+    })),
+  }));

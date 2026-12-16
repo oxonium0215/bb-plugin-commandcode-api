@@ -482,6 +482,7 @@ export async function* streamGatewayGenerate(
       headers: {
         authorization: `Bearer ${args.apiKey}`,
         "content-type": "application/json",
+        "user-agent": "cli",
         "x-command-code-version": CC_VERSION,
         "x-cli-environment": "production",
         "x-co-flag": "false",
