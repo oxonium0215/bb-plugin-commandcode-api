@@ -321,6 +321,7 @@ function classifyGatewayError(
     upper.includes("PREMIUM_CREDITS_EXHAUSTED") ||
     upper.includes("QUOTA") ||
     upper.includes("INSUFFICIENT_CREDITS") ||
+    upper.includes("INSUFFICIENT CREDITS") ||
     upper.includes("USAGE_LIMIT") ||
     upper.includes("SPEND_LIMIT") ||
     upper.includes("CREDIT_LIMIT")
