@@ -1,3 +1,4 @@
+import { logWarn } from "./log.js";
 import { arch, platform } from "node:os";
 import { Agent, fetch as undiciFetch, type Dispatcher } from "undici";
 import {
@@ -506,6 +507,9 @@ export async function* streamGatewayGenerate(
   if (!response.ok) {
     if (idleTimer) clearTimeout(idleTimer);
     const raw = await response.text().catch(() => "");
+    logWarn(
+      `gateway HTTP ${response.status} [${args.model}]: ${raw.slice(0, 1000)}`,
+    );
     const detail = gatewayErrorDetail(raw) ?? `HTTP ${response.status}`;
     const { category, retryable } = classifyGatewayError(
       response.status,
@@ -551,6 +555,7 @@ export async function* streamGatewayGenerate(
 
     switch (ev.type) {
       case "error": {
+        logWarn(`stream error [${args.model}]: ${line.slice(0, 1000)}`);
         const errObj = isRecord(ev.error) ? ev.error : ev;
         const status =
           typeof errObj.statusCode === "number" ? errObj.statusCode : null;
