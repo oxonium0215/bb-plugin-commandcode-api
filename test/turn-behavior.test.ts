@@ -1,4 +1,8 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +15,11 @@ function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), "ccapi-turn-"));
 }
 
-function makeSession(dir: string, baseURL: string, threadId: string): LiveThreadSession {
+function makeSession(
+  dir: string,
+  baseURL: string,
+  threadId: string,
+): LiveThreadSession {
   return {
     threadId,
     providerThreadId: `ccapi_${threadId}`,
@@ -24,14 +32,22 @@ function makeSession(dir: string, baseURL: string, threadId: string): LiveThread
       permissionEscalation: "deny",
       permissionScope: "workspace",
       envVars: {
-        COMMANDCODE_ACCOUNTS: JSON.stringify([{ id: "a1", label: "Only", apiKey: "key_only", enabled: true }]),
+        COMMANDCODE_ACCOUNTS: JSON.stringify([
+          { id: "a1", label: "Only", apiKey: "key_only", enabled: true },
+        ]),
       },
       providerOptions: { baseURL, http1: true },
     },
     dynamicTools: [],
     disallowedTools: new Set(),
     messages: [],
-    totalUsage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 },
+    totalUsage: {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 0,
+    },
     activeAbort: null,
     running: false,
     queuedSteers: [],
@@ -69,7 +85,7 @@ describe("steer during a turn", () => {
         res.end(JSON.stringify({ data: [] }));
         return;
       }
-      if (req.url !== "/alpha/generate") {
+      if (req.url !== "/v1/generate") {
         res.writeHead(404);
         res.end();
         return;
@@ -82,7 +98,9 @@ describe("steer during a turn", () => {
         bodies.push(raw);
         if (bodies.length === 1) {
           // Behave like BB: the steer arrives while step 1 is still streaming.
-          session?.queuedSteers.push([{ type: "text", text: "also rename the module", mentions: [] }]);
+          session?.queuedSteers.push([
+            { type: "text", text: "also rename the module", mentions: [] },
+          ]);
           writeTextStep(res, "first step done");
           return;
         }
@@ -104,7 +122,8 @@ describe("steer during a turn", () => {
           handleToolCallResponse: () => false,
           resolvePendingToolCalls: () => {},
         },
-        emit: (_tid, d) => deltas.push(...(d as Array<{ kind?: string; status?: string }>)),
+        emit: (_tid, d) =>
+          deltas.push(...(d as Array<{ kind?: string; status?: string }>)),
         accountStore: new AccountStateStore(join(dir, "account-state.json")),
       });
 
@@ -128,7 +147,7 @@ describe("steer during a turn", () => {
         res.end(JSON.stringify({ data: [] }));
         return;
       }
-      if (req.url !== "/alpha/generate") {
+      if (req.url !== "/v1/generate") {
         res.writeHead(404);
         res.end();
         return;
@@ -174,7 +193,7 @@ describe("abort while a tool is running", () => {
         res.end(JSON.stringify({ data: [] }));
         return;
       }
-      if (req.url !== "/alpha/generate") {
+      if (req.url !== "/v1/generate") {
         res.writeHead(404);
         res.end();
         return;
@@ -190,7 +209,9 @@ describe("abort while a tool is running", () => {
             input: { note: "never returns" },
           }) + "\n",
         );
-        res.write(JSON.stringify({ type: "finish", finishReason: "tool-calls" }) + "\n");
+        res.write(
+          JSON.stringify({ type: "finish", finishReason: "tool-calls" }) + "\n",
+        );
         res.end();
       });
     });
@@ -198,7 +219,13 @@ describe("abort while a tool is running", () => {
 
     try {
       session = makeSession(dir, baseURL, "thr_abort_tool");
-      session.dynamicTools = [{ name: "slow", description: "Never returns", inputSchema: { type: "object" } }];
+      session.dynamicTools = [
+        {
+          name: "slow",
+          description: "Never returns",
+          inputSchema: { type: "object" },
+        },
+      ];
       const deltas: Array<Record<string, unknown>> = [];
       const t0 = Date.now();
       await runAgentTurn({
@@ -211,17 +238,26 @@ describe("abort while a tool is running", () => {
           // the turn: the loop waited for it no matter what Stop did.
           forwardToolCall: () =>
             new Promise<{ content: string; isError: boolean }>((resolve) => {
-              const timer = setTimeout(() => resolve({ content: "too late", isError: false }), 5000);
+              const timer = setTimeout(
+                () => resolve({ content: "too late", isError: false }),
+                5000,
+              );
               timer.unref?.();
             }),
           handleToolCallResponse: () => false,
           resolvePendingToolCalls: () => {},
         },
         emit: (_tid, d) => {
-          for (const delta of d as Array<{ kind?: string; key?: { providerItemId?: string } }>) {
+          for (const delta of d as Array<{
+            kind?: string;
+            key?: { providerItemId?: string };
+          }>) {
             deltas.push(delta);
             // Stop arrives as soon as the call is announced and before it returns.
-            if (delta.kind === "item.open" && delta.key?.providerItemId === "tool_call_slow") {
+            if (
+              delta.kind === "item.open" &&
+              delta.key?.providerItemId === "tool_call_slow"
+            ) {
               session?.activeAbort?.abort();
             }
           }
@@ -239,7 +275,9 @@ describe("abort while a tool is running", () => {
         role: "tool",
         content: [{ toolCallId: "call_slow", output: { type: "error-text" } }],
       });
-      const result = session.messages.at(-1) as { content: Array<{ output: { value: string } }> };
+      const result = session.messages.at(-1) as {
+        content: Array<{ output: { value: string } }>;
+      };
       expect(result.content[0]?.output.value).toContain("[Interrupted]");
 
       // And its late completion must not close an item on the finished turn.
@@ -260,7 +298,7 @@ describe("a tool that throws", () => {
         res.end(JSON.stringify({ data: [] }));
         return;
       }
-      if (req.url !== "/alpha/generate") {
+      if (req.url !== "/v1/generate") {
         res.writeHead(404);
         res.end();
         return;
@@ -278,7 +316,10 @@ describe("a tool that throws", () => {
               input: { note: "explode" },
             }) + "\n",
           );
-          res.write(JSON.stringify({ type: "finish", finishReason: "tool-calls" }) + "\n");
+          res.write(
+            JSON.stringify({ type: "finish", finishReason: "tool-calls" }) +
+              "\n",
+          );
           res.end();
           return;
         }
@@ -289,7 +330,13 @@ describe("a tool that throws", () => {
 
     try {
       const session = makeSession(dir, baseURL, "thr_boom");
-      session.dynamicTools = [{ name: "boom", description: "Always explodes", inputSchema: { type: "object" } }];
+      session.dynamicTools = [
+        {
+          name: "boom",
+          description: "Always explodes",
+          inputSchema: { type: "object" },
+        },
+      ];
       const deltas: Array<Record<string, unknown>> = [];
       await runAgentTurn({
         session,
@@ -303,7 +350,8 @@ describe("a tool that throws", () => {
           handleToolCallResponse: () => false,
           resolvePendingToolCalls: () => {},
         },
-        emit: (_tid, d) => deltas.push(...(d as Array<Record<string, unknown>>)),
+        emit: (_tid, d) =>
+          deltas.push(...(d as Array<Record<string, unknown>>)),
         accountStore: new AccountStateStore(join(dir, "account-state.json")),
       });
 

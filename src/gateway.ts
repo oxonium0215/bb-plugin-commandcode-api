@@ -23,7 +23,15 @@ export type GatewayContentBlock =
 
 export type GatewayMessage =
   | { role: "assistant"; content: GatewayContentBlock[] }
-  | { role: "user"; content: string | Array<{ type: "text"; text: string } | { type: "image"; image: string; mimeType: string }> }
+  | {
+      role: "user";
+      content:
+        | string
+        | Array<
+            | { type: "text"; text: string }
+            | { type: "image"; image: string; mimeType: string }
+          >;
+    }
   | {
       role: "tool";
       content: Array<{
@@ -48,7 +56,12 @@ export type GatewayStreamEvent =
   | { type: "text-start" }
   | { type: "text-delta"; text: string }
   | { type: "text-end" }
-  | { type: "tool-call"; callId: string; name: string; input: Record<string, unknown> }
+  | {
+      type: "tool-call";
+      callId: string;
+      name: string;
+      input: Record<string, unknown>;
+    }
   | { type: "usage"; usage: GatewayUsage }
   | { type: "finish"; finishReason: string; usage?: GatewayUsage };
 
@@ -87,7 +100,9 @@ export class GatewayError extends Error {
   }
 }
 
-export function isAccountSwitchableCategory(category: GatewayErrorCategory): boolean {
+export function isAccountSwitchableCategory(
+  category: GatewayErrorCategory,
+): boolean {
   switch (category) {
     case "unauthorized":
     case "budget-exceeded":
@@ -125,30 +140,43 @@ function allowsNull(schema: Record<string, unknown>): boolean {
   if (Array.isArray(schema.type) && schema.type.includes("null")) return true;
   if (schema.const === null) return true;
   if (Array.isArray(schema.enum) && schema.enum.includes(null)) return true;
-  return Array.isArray(schema.anyOf) && schema.anyOf.some((s) => isRecord(s) && allowsNull(s));
+  return (
+    Array.isArray(schema.anyOf) &&
+    schema.anyOf.some((s) => isRecord(s) && allowsNull(s))
+  );
 }
 
-function optionalAsNull(property: Record<string, unknown>): Record<string, unknown> {
-  const baseDesc = typeof property.description === "string" ? property.description.trim() : "";
-  const description = baseDesc ? `${baseDesc} ${NULL_ARGUMENT_HINT}` : NULL_ARGUMENT_HINT;
+function optionalAsNull(
+  property: Record<string, unknown>,
+): Record<string, unknown> {
+  const baseDesc =
+    typeof property.description === "string" ? property.description.trim() : "";
+  const description = baseDesc
+    ? `${baseDesc} ${NULL_ARGUMENT_HINT}`
+    : NULL_ARGUMENT_HINT;
   return {
     anyOf: [
       { ...property, description },
-      { type: "null", description: "Use null when you do not need this argument." },
+      {
+        type: "null",
+        description: "Use null when you do not need this argument.",
+      },
     ],
   };
 }
 
 /**
  * Rewrite optional tool schema properties to accept explicit `null` because
- * the `/alpha/generate` Responses backend treats every declared property as required.
+ * the `/v1/generate` Responses backend treats every declared property as required.
  */
 export function clientSchema(parameters: unknown): unknown {
   if (!isRecord(parameters)) return parameters;
   const schema: Record<string, unknown> = { ...parameters };
   if (isRecord(parameters.properties)) {
     const required = new Set(
-      Array.isArray(parameters.required) ? parameters.required.filter((x): x is string => typeof x === "string") : [],
+      Array.isArray(parameters.required)
+        ? parameters.required.filter((x): x is string => typeof x === "string")
+        : [],
     );
     const properties: Record<string, unknown> = {};
     for (const [name, prop] of Object.entries(parameters.properties)) {
@@ -179,7 +207,10 @@ export function dropNullArguments(value: unknown, schema?: unknown): unknown {
     return value.map((entry) => dropNullArguments(entry, itemSchema));
   }
   if (!isRecord(value)) return value;
-  const properties = isRecord(schema) && isRecord(schema.properties) ? schema.properties : undefined;
+  const properties =
+    isRecord(schema) && isRecord(schema.properties)
+      ? schema.properties
+      : undefined;
   const required = new Set(
     isRecord(schema) && Array.isArray(schema.required)
       ? schema.required.filter((x): x is string => typeof x === "string")
@@ -189,7 +220,8 @@ export function dropNullArguments(value: unknown, schema?: unknown): unknown {
   for (const [name, entry] of Object.entries(value)) {
     if (entry === null) {
       const declared = properties?.[name];
-      if (isRecord(declared) && !required.has(name) && !allowsNull(declared)) continue;
+      if (isRecord(declared) && !required.has(name) && !allowsNull(declared))
+        continue;
     }
     dropped[name] = dropNullArguments(entry, properties?.[name]);
   }
@@ -206,13 +238,15 @@ function gatewayErrorDetail(body: string): string | undefined {
   if (trimmed.length === 0) return undefined;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
-    const envelope = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : parsed;
+    const envelope =
+      isRecord(parsed) && isRecord(parsed.error) ? parsed.error : parsed;
     if (isRecord(envelope)) {
       const msg =
         (typeof envelope.message === "string" && envelope.message.trim()) ||
         (typeof envelope.detail === "string" && envelope.detail.trim()) ||
         undefined;
-      const code = typeof envelope.code === "string" ? envelope.code.trim() : undefined;
+      const code =
+        typeof envelope.code === "string" ? envelope.code.trim() : undefined;
       if (msg) return code && !msg.includes(code) ? `${msg} [${code}]` : msg;
     }
   } catch {
@@ -242,7 +276,8 @@ export function parseRetryAfterMs(
   if (!trimmed.startsWith("{")) return null;
   try {
     const parsed = JSON.parse(trimmed) as unknown;
-    const envelope = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : parsed;
+    const envelope =
+      isRecord(parsed) && isRecord(parsed.error) ? parsed.error : parsed;
     if (!isRecord(envelope)) return null;
 
     const rawMs = envelope.retryAfterMs ?? envelope.retry_after_ms;
@@ -273,9 +308,13 @@ export function parseRetryAfterMs(
   return null;
 }
 
-function classifyGatewayError(status: number | null, detail: string): { category: GatewayErrorCategory; retryable: boolean } {
+function classifyGatewayError(
+  status: number | null,
+  detail: string,
+): { category: GatewayErrorCategory; retryable: boolean } {
   const upper = detail.toUpperCase();
-  if (upper.includes("MODEL_NOT_IN_PLAN")) return { category: "policy", retryable: false };
+  if (upper.includes("MODEL_NOT_IN_PLAN"))
+    return { category: "policy", retryable: false };
   if (
     status === 402 ||
     upper.includes("PREMIUM_CREDITS_EXHAUSTED") ||
@@ -287,28 +326,50 @@ function classifyGatewayError(status: number | null, detail: string): { category
   ) {
     return { category: "budget-exceeded", retryable: false };
   }
-  if (status === 429 || upper.includes("RATE_LIMITED") || upper.includes("TOO_MANY_REQUESTS")) {
+  if (
+    status === 429 ||
+    upper.includes("RATE_LIMITED") ||
+    upper.includes("TOO_MANY_REQUESTS")
+  ) {
     return { category: "rate-limit", retryable: true };
   }
-  if (status === 401 || status === 403 || upper.includes("INVALID_API_KEY") || upper.includes("UNAUTHORIZED")) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    upper.includes("INVALID_API_KEY") ||
+    upper.includes("UNAUTHORIZED")
+  ) {
     return { category: "unauthorized", retryable: false };
   }
   if (status === 400) {
-    return upper.includes("CONTEXT") || upper.includes("TOO LONG") || upper.includes("MAXIMUM CONTEXT")
+    return upper.includes("CONTEXT") ||
+      upper.includes("TOO LONG") ||
+      upper.includes("MAXIMUM CONTEXT")
       ? { category: "context-window-exceeded", retryable: false }
       : { category: "bad-request", retryable: false };
   }
-  if (status !== null && status >= 500) return { category: "overloaded", retryable: true };
+  if (status !== null && status >= 500)
+    return { category: "overloaded", retryable: true };
   return { category: "unknown", retryable: false };
 }
 
 function parseUsage(raw: unknown): GatewayUsage | undefined {
   if (!isRecord(raw)) return undefined;
-  const inDetails = isRecord(raw.inputTokenDetails) ? raw.inputTokenDetails : undefined;
-  const outDetails = isRecord(raw.outputTokenDetails) ? raw.outputTokenDetails : undefined;
-  const cacheRead = typeof inDetails?.cacheReadTokens === "number" ? inDetails.cacheReadTokens : 0;
+  const inDetails = isRecord(raw.inputTokenDetails)
+    ? raw.inputTokenDetails
+    : undefined;
+  const outDetails = isRecord(raw.outputTokenDetails)
+    ? raw.outputTokenDetails
+    : undefined;
+  const cacheRead =
+    typeof inDetails?.cacheReadTokens === "number"
+      ? inDetails.cacheReadTokens
+      : 0;
   const totalIn = typeof raw.inputTokens === "number" ? raw.inputTokens : 0;
-  const noCache = typeof inDetails?.noCacheTokens === "number" ? inDetails.noCacheTokens : undefined;
+  const noCache =
+    typeof inDetails?.noCacheTokens === "number"
+      ? inDetails.noCacheTokens
+      : undefined;
   const inputTokens = noCache ?? Math.max(0, totalIn - cacheRead);
   const outputTokens =
     typeof raw.outputTokens === "number"
@@ -316,8 +377,16 @@ function parseUsage(raw: unknown): GatewayUsage | undefined {
       : typeof outDetails?.textTokens === "number"
         ? outDetails.textTokens
         : 0;
-  const reasoningTokens = typeof outDetails?.reasoningTokens === "number" ? outDetails.reasoningTokens : 0;
-  return { inputTokens, outputTokens, cacheReadTokens: cacheRead, reasoningTokens };
+  const reasoningTokens =
+    typeof outDetails?.reasoningTokens === "number"
+      ? outDetails.reasoningTokens
+      : 0;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: cacheRead,
+    reasoningTokens,
+  };
 }
 
 export interface StreamGenerateArgs {
@@ -349,7 +418,8 @@ export async function completeGatewayText(
 }
 export async function* streamGatewayGenerate(
   args: StreamGenerateArgs,
-): AsyncGenerator<GatewayStreamEvent> {  const baseURL = (args.baseURL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+): AsyncGenerator<GatewayStreamEvent> {
+  const baseURL = (args.baseURL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
   const effortSet = new Set<string>(GATEWAY_EFFORTS);
   const params: Record<string, unknown> = {
     model: args.model,
@@ -392,7 +462,9 @@ export async function* streamGatewayGenerate(
   const bumpIdleTimer = () => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      timeoutController.abort(new Error(`Stream idle timeout after ${STREAM_IDLE_TIMEOUT_MS}ms`));
+      timeoutController.abort(
+        new Error(`Stream idle timeout after ${STREAM_IDLE_TIMEOUT_MS}ms`),
+      );
     }, STREAM_IDLE_TIMEOUT_MS);
     idleTimer.unref?.();
   };
@@ -405,7 +477,7 @@ export async function* streamGatewayGenerate(
 
   let response;
   try {
-    response = await undiciFetch(`${baseURL}/alpha/generate`, {
+    response = await undiciFetch(`${baseURL}/v1/generate`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${args.apiKey}`,
@@ -422,21 +494,43 @@ export async function* streamGatewayGenerate(
     if (idleTimer) clearTimeout(idleTimer);
     if (args.signal?.aborted) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    throw new GatewayError(`Gateway connection failed: ${msg}`, "connection-failed", null, true);
+    throw new GatewayError(
+      `Gateway connection failed: ${msg}`,
+      "connection-failed",
+      null,
+      true,
+    );
   }
 
   if (!response.ok) {
     if (idleTimer) clearTimeout(idleTimer);
     const raw = await response.text().catch(() => "");
     const detail = gatewayErrorDetail(raw) ?? `HTTP ${response.status}`;
-    const { category, retryable } = classifyGatewayError(response.status, detail);
-    const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), raw);
-    throw new GatewayError(`${detail} [model=${args.model}]`, category, response.status, retryable, retryAfterMs);
+    const { category, retryable } = classifyGatewayError(
+      response.status,
+      detail,
+    );
+    const retryAfterMs = parseRetryAfterMs(
+      response.headers.get("retry-after"),
+      raw,
+    );
+    throw new GatewayError(
+      `${detail} [model=${args.model}]`,
+      category,
+      response.status,
+      retryable,
+      retryAfterMs,
+    );
   }
 
   if (!response.body) {
     if (idleTimer) clearTimeout(idleTimer);
-    throw new GatewayError("Gateway returned empty response body", "stream-disconnected", response.status, true);
+    throw new GatewayError(
+      "Gateway returned empty response body",
+      "stream-disconnected",
+      response.status,
+      true,
+    );
   }
 
   const reader = response.body.getReader();
@@ -457,15 +551,23 @@ export async function* streamGatewayGenerate(
     switch (ev.type) {
       case "error": {
         const errObj = isRecord(ev.error) ? ev.error : ev;
-        const status = typeof errObj.statusCode === "number" ? errObj.statusCode : null;
-        const bodyText = typeof errObj.responseBody === "string" ? errObj.responseBody : "";
+        const status =
+          typeof errObj.statusCode === "number" ? errObj.statusCode : null;
+        const bodyText =
+          typeof errObj.responseBody === "string" ? errObj.responseBody : "";
         const msg =
           (typeof errObj.message === "string" && errObj.message.trim()) ||
           gatewayErrorDetail(bodyText) ||
           JSON.stringify(ev);
         const { category, retryable } = classifyGatewayError(status, msg);
         const retryAfterMs = parseRetryAfterMs(null, bodyText || line);
-        throw new GatewayError(`${msg} [model=${args.model}]`, category, status, retryable, retryAfterMs);
+        throw new GatewayError(
+          `${msg} [model=${args.model}]`,
+          category,
+          status,
+          retryable,
+          retryAfterMs,
+        );
       }
       case "reasoning-start":
         return [{ type: "reasoning-start" }];
@@ -524,7 +626,11 @@ export async function* streamGatewayGenerate(
             : typeof ev.rawFinishReason === "string"
               ? ev.rawFinishReason
               : "stop";
-        out.push({ type: "finish", finishReason: reason, ...(usage ? { usage } : {}) });
+        out.push({
+          type: "finish",
+          finishReason: reason,
+          ...(usage ? { usage } : {}),
+        });
         return out;
       }
       default:
@@ -585,7 +691,10 @@ export async function probeGatewayApiKey(args: {
   message: string;
 }> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error("Probe timed out after 15s")), 15_000);
+  const timeout = setTimeout(
+    () => controller.abort(new Error("Probe timed out after 15s")),
+    15_000,
+  );
   timeout.unref?.();
 
   try {

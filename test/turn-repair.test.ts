@@ -1,4 +1,8 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,14 +16,18 @@ import { ThreadSessionStore } from "../src/session-store.js";
 function toolCallIds(messages: readonly GatewayMessage[]): string[] {
   return messages.flatMap((message) =>
     message.role === "assistant"
-      ? message.content.filter((part) => part.type === "tool-call").map((part) => part.toolCallId)
+      ? message.content
+          .filter((part) => part.type === "tool-call")
+          .map((part) => part.toolCallId)
       : [],
   );
 }
 
 function toolResultIds(messages: readonly GatewayMessage[]): string[] {
   return messages.flatMap((message) =>
-    message.role === "tool" ? message.content.map((part) => part.toolCallId) : [],
+    message.role === "tool"
+      ? message.content.map((part) => part.toolCallId)
+      : [],
   );
 }
 
@@ -34,7 +42,7 @@ async function startStubGateway(
       res.end(JSON.stringify({ data: [] }));
       return;
     }
-    if (req.url !== "/alpha/generate") {
+    if (req.url !== "/v1/generate") {
       res.writeHead(404);
       res.end();
       return;
@@ -53,7 +61,11 @@ async function startStubGateway(
   return { baseURL: `http://127.0.0.1:${port}`, close: () => server.close() };
 }
 
-function makeSession(dir: string, baseURL: string, threadId: string): LiveThreadSession {
+function makeSession(
+  dir: string,
+  baseURL: string,
+  threadId: string,
+): LiveThreadSession {
   return {
     threadId,
     providerThreadId: `ccapi_${threadId}`,
@@ -101,7 +113,9 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
     const gateway = await startStubGateway((res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`${JSON.stringify({ type: "text-start" })}\n`);
-      res.write(`${JSON.stringify({ type: "text-delta", text: "writing your files" })}\n`);
+      res.write(
+        `${JSON.stringify({ type: "text-delta", text: "writing your files" })}\n`,
+      );
       res.write(`${JSON.stringify({ type: "text-end" })}\n`);
       res.write(
         `${JSON.stringify({
@@ -119,7 +133,9 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
           input: { path: "second.txt", content: "second" },
         })}\n`,
       );
-      res.write(`${JSON.stringify({ type: "finish", finishReason: "tool-calls" })}\n`);
+      res.write(
+        `${JSON.stringify({ type: "finish", finishReason: "tool-calls" })}\n`,
+      );
       res.end();
     });
     const session = makeSession(dir, gateway.baseURL, "thr_turn_repair");
@@ -138,10 +154,14 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
             key?: { providerItemId?: string };
             status?: string;
           }>) {
-            if (delta.kind === "turn.boundary" && delta.status) boundary.push(delta.status);
+            if (delta.kind === "turn.boundary" && delta.status)
+              boundary.push(delta.status);
             // Abort as soon as the agent announces the first write: the second
             // call is then never started, which is the dangling-call case.
-            if (delta.kind === "item.open" && delta.key?.providerItemId === "tool_call_first") {
+            if (
+              delta.kind === "item.open" &&
+              delta.key?.providerItemId === "tool_call_first"
+            ) {
               session.activeAbort?.abort();
             }
           }
@@ -150,11 +170,19 @@ describe("runAgentTurn aborted while a tool batch is running", () => {
       });
 
       expect(boundary).toEqual(["interrupted"]);
-      expect(toolCallIds(session.messages)).toEqual(["call_first", "call_second"]);
-      expect(toolResultIds(session.messages)).toEqual(["call_first", "call_second"]);
+      expect(toolCallIds(session.messages)).toEqual([
+        "call_first",
+        "call_second",
+      ]);
+      expect(toolResultIds(session.messages)).toEqual([
+        "call_first",
+        "call_second",
+      ]);
       expect(session.messages[session.messages.length - 1]).toMatchObject({
         role: "tool",
-        content: [{ toolCallId: "call_second", output: { type: "error-text" } }],
+        content: [
+          { toolCallId: "call_second", output: { type: "error-text" } },
+        ],
       });
       expect(readFileSync(join(dir, "first.txt"), "utf8")).toBe("first");
       expect(existsSync(join(dir, "second.txt"))).toBe(false);
@@ -177,9 +205,13 @@ describe("runAgentTurn on a history with an unanswered tool call", () => {
       (res) => {
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(`${JSON.stringify({ type: "text-start" })}\n`);
-        res.write(`${JSON.stringify({ type: "text-delta", text: "carrying on" })}\n`);
+        res.write(
+          `${JSON.stringify({ type: "text-delta", text: "carrying on" })}\n`,
+        );
         res.write(`${JSON.stringify({ type: "text-end" })}\n`);
-        res.write(`${JSON.stringify({ type: "finish", finishReason: "stop" })}\n`);
+        res.write(
+          `${JSON.stringify({ type: "finish", finishReason: "stop" })}\n`,
+        );
         res.end();
       },
       (body) => bodies.push(body),
@@ -191,7 +223,12 @@ describe("runAgentTurn on a history with an unanswered tool call", () => {
       {
         role: "assistant",
         content: [
-          { type: "tool-call", toolCallId: "call_stale", toolName: "bash", input: { command: "npm run dev" } },
+          {
+            type: "tool-call",
+            toolCallId: "call_stale",
+            toolName: "bash",
+            input: { command: "npm run dev" },
+          },
         ],
       },
     );
@@ -234,9 +271,13 @@ describe("turn deltas", () => {
     const gateway = await startStubGateway((res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`${JSON.stringify({ type: "text-start" })}\n`);
-      res.write(`${JSON.stringify({ type: "text-delta", text: "nothing to do" })}\n`);
+      res.write(
+        `${JSON.stringify({ type: "text-delta", text: "nothing to do" })}\n`,
+      );
       res.write(`${JSON.stringify({ type: "text-end" })}\n`);
-      res.write(`${JSON.stringify({ type: "finish", finishReason: "stop" })}\n`);
+      res.write(
+        `${JSON.stringify({ type: "finish", finishReason: "stop" })}\n`,
+      );
       res.end();
     });
     const session = makeSession(dir, gateway.baseURL, "thr_turn_deltas");
@@ -266,12 +307,16 @@ describe("turn deltas", () => {
         tagged,
         "a turn delta carries providerTurnId: BB then skips assigning currentTurnId, drops the turn's items and never emits turn/input/accepted",
       ).toEqual([]);
-      expect(deltas.filter((delta) => delta.kind === "turn.open")).toEqual([{ kind: "turn.open" }]);
+      expect(deltas.filter((delta) => delta.kind === "turn.open")).toEqual([
+        { kind: "turn.open" },
+      ]);
 
       const boundary = deltas.find((delta) => delta.kind === "turn.boundary");
       expect(boundary).toMatchObject({ status: "completed" });
       expect(boundary?.providerCheckpointId).toBeTypeOf("string");
-      expect(boundary?.providerCheckpointId as string).toMatch(/^ccapi:.*:\d+$/);
+      expect(boundary?.providerCheckpointId as string).toMatch(
+        /^ccapi:.*:\d+$/,
+      );
     } finally {
       gateway.close();
       rmSync(dir, { recursive: true, force: true });
